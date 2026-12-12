@@ -40,8 +40,19 @@ enum Commands {
     Stop,
     /// Trigger reload of the running daemon
     Reload,
+    /// Trigger hot-reload of the connected Chrome extension
+    ReloadExtension,
     /// Check whether OnlyDOMs binary is up to date with repository source
     CheckUpdate,
+    /// Rebuild release binary, reload daemon & extension, and sync agent skills
+    Update {
+        /// Run `git pull --ff-only` before rebuilding
+        #[arg(long, default_value_t = false)]
+        pull: bool,
+        /// Skip triggering Chrome extension reload
+        #[arg(long, default_value_t = false)]
+        skip_extension: bool,
+    },
     /// Open a URL in a new browser tab and attach to it
     Open {
         /// Target URL (e.g. https://www.instagram.com)
@@ -83,10 +94,36 @@ enum Commands {
         #[arg(long)]
         tab_id: Option<u64>,
     },
+    /// Fetch and rank tab JS/CSS/HTML sources or trace a CTA action's stacktrace & dynamic chunks
+    Sources {
+        /// CSS selector of CTA element to inspect or trace
+        #[arg(long)]
+        cta: Option<String>,
+        /// Visible text of CTA element
+        #[arg(long)]
+        text: Option<String>,
+        /// Actually trigger/click the CTA and capture stacktraces + V8 coverage delta + dynamic chunks
+        #[arg(long, default_value_t = false)]
+        trace: bool,
+        /// Search symbol, endpoint, or keyword inside tab sources
+        #[arg(long)]
+        query: Option<String>,
+        /// Substring filter on script/resource URL
+        #[arg(long)]
+        url_filter: Option<String>,
+        /// Relative directory to export full ranked sources and manifest.json
+        #[arg(long)]
+        save_dir: Option<String>,
+        /// Target tab ID (defaults to active/assigned tab)
+        #[arg(long)]
+        tab_id: Option<u64>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    onlydoms::update_checker::cleanup_stale_old_binary();
+
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
@@ -108,17 +145,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let resp = send_control_cmd(cli.ipc_port, "RELOAD").await?;
             println!("OnlyDOMs daemon reload response: {}", resp);
         }
+        Some(Commands::ReloadExtension) => {
+            let resp = send_control_cmd(cli.ipc_port, "RELOAD_EXTENSION").await?;
+            println!("OnlyDOMs extension reload response: {}", resp);
+        }
         Some(Commands::CheckUpdate) => {
             let result = onlydoms::update_checker::check_for_updates();
             println!("{}", serde_json::to_string_pretty(&result)?);
             if result.is_outdated {
-                println!("\n⚠️ Update Available! Reasons:");
+                println!("\nUpdate Available! Reasons:");
                 for r in &result.reasons {
                     println!("  • {}", r);
                 }
             } else {
-                println!("\n✔ OnlyDOMs binary is up to date.");
+                println!("\nOnlyDOMs binary is up to date.");
             }
+        }
+        Some(Commands::Update { pull, skip_extension }) => {
+            run_cli_update(cli.port, cli.ipc_port, pull, skip_extension).await?;
         }
         Some(Commands::Open { url }) => {
             ensure_daemon_running(cli.port, cli.ipc_port).await?;
@@ -218,6 +262,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let res = send_mcp_cmd(cli.ipc_port, "interact", args).await?;
             let text = extract_mcp_text(&res)?;
             println!("{}", text);
+        }
+        Some(Commands::Sources { cta, text, trace, query, url_filter, save_dir, tab_id }) => {
+            ensure_daemon_running(cli.port, cli.ipc_port).await?;
+            let (tool_name, args) = if trace {
+                let mut a = serde_json::json!({ "action": "click" });
+                if let Some(sel) = cta { a["selector"] = serde_json::json!(sel); }
+                if let Some(txt) = text { a["text"] = serde_json::json!(txt); }
+                if let Some(sd) = save_dir { a["save_dir"] = serde_json::json!(sd); }
+                if let Some(t) = tab_id { a["tab_id"] = serde_json::json!(t); }
+                ("trace_action_sources", a)
+            } else {
+                let mut a = serde_json::json!({});
+                if cta.is_some() || text.is_some() {
+                    let mut c = serde_json::json!({});
+                    if let Some(sel) = cta { c["selector"] = serde_json::json!(sel); }
+                    if let Some(txt) = text { c["text"] = serde_json::json!(txt); }
+                    a["cta"] = c;
+                }
+                if let Some(q) = query { a["query"] = serde_json::json!(q); }
+                if let Some(uf) = url_filter { a["url_filter"] = serde_json::json!(uf); }
+                if let Some(sd) = save_dir { a["save_dir"] = serde_json::json!(sd); }
+                if let Some(t) = tab_id { a["tab_id"] = serde_json::json!(t); }
+                ("get_tab_sources", a)
+            };
+            let res = send_mcp_cmd(cli.ipc_port, tool_name, args).await?;
+            let out_text = extract_mcp_text(&res)?;
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&out_text) {
+                println!("{}", serde_json::to_string_pretty(&parsed)?);
+            } else {
+                println!("{}", out_text);
+            }
         }
         None => {
             // Default MCP entrypoint: run as lightweight proxy, auto-starting daemon if needed
@@ -394,19 +469,39 @@ async fn run_in_process_fallback(ws_port: u16) -> Result<(), Box<dyn std::error:
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin).lines();
     let mut stdout = tokio::io::stdout();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(128);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(line) = out_rx.recv().await {
+            if stdout.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if stdout.write_all(b"\n").await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
 
     while let Ok(Some(line)) = reader.next_line().await {
         if let Ok(req) = serde_json::from_str::<mcp_protocol::McpRequest>(&line) {
-            if let Some(res) = mcp_protocol::handle_mcp_request(&client_id, req, state.clone()).await {
-                if let Ok(json_res) = serde_json::to_string(&res) {
-                    let _ = stdout.write_all(json_res.as_bytes()).await;
-                    let _ = stdout.write_all(b"\n").await;
-                    let _ = stdout.flush().await;
+            let cid = client_id.clone();
+            let st = state.clone();
+            let tx = out_tx.clone();
+            tokio::spawn(async move {
+                if let Some(res) = mcp_protocol::handle_mcp_request(&cid, req, st).await {
+                    if let Ok(json_res) = serde_json::to_string(&res) {
+                        let _ = tx.send(json_res).await;
+                    }
                 }
-            }
+            });
         }
     }
 
+    drop(out_tx);
+    let _ = writer_task.await;
     Ok(())
 }
 
@@ -443,4 +538,104 @@ async fn send_control_cmd(tcp_ipc_port: u16, cmd: &str) -> Result<String, Box<dy
     }
 
     Ok("OK".to_string())
+}
+
+async fn run_cli_update(
+    ws_port: u16,
+    tcp_ipc_port: u16,
+    pull: bool,
+    skip_extension: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let repo_root = onlydoms::update_checker::find_repo_root()
+        .ok_or("Could not locate OnlyDOMs repository root (mcp-server/Cargo.toml)")?;
+    let manifest = repo_root.join("mcp-server").join("Cargo.toml");
+
+    if pull {
+        println!("[1/4] Pulling latest commits (git pull --ff-only)...");
+        let pull_out = std::process::Command::new("git")
+            .args(["pull", "--ff-only"])
+            .current_dir(&repo_root)
+            .output()?;
+        if !pull_out.status.success() {
+            let err = String::from_utf8_lossy(&pull_out.stderr);
+            return Err(format!("git pull --ff-only failed: {}", err.trim()).into());
+        }
+        let stdout = String::from_utf8_lossy(&pull_out.stdout);
+        if !stdout.trim().is_empty() {
+            println!("      {}", stdout.trim());
+        }
+    }
+
+    let was_running = daemon::is_daemon_running().await;
+    if cfg!(windows) && was_running {
+        println!("[*] Stopping running Windows daemon prior to binary rebuild...");
+        let _ = send_control_cmd(tcp_ipc_port, "STOP").await;
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    }
+
+    println!("[2/4] Building OnlyDOMs release binary...");
+    onlydoms::update_checker::run_cargo_build(&manifest)?;
+    println!("      Build succeeded.");
+
+    println!("[3/4] Syncing eager agent skill definitions...");
+    let skill_src = repo_root.join("skills").join("onlydoms").join("SKILL.md");
+    if skill_src.exists() {
+        let gh_skill_dir = repo_root.join(".github").join("skills").join("onlydoms");
+        let _ = std::fs::create_dir_all(&gh_skill_dir);
+        let _ = std::fs::copy(&skill_src, gh_skill_dir.join("SKILL.md"));
+
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            let home_dir = std::path::PathBuf::from(home);
+            let parents = [
+                home_dir.join(".gemini").join("config"),
+                home_dir.join(".agents"),
+                home_dir.join(".copilot"),
+                home_dir.join(".claude"),
+                home_dir.join(".cursor"),
+                home_dir.join(".codeium").join("windsurf"),
+                home_dir.join(".gemini").join("config").join("plugins").join("onlydoms"),
+            ];
+            for parent in &parents {
+                if parent.exists() {
+                    let dst_dir = parent.join("skills").join("onlydoms");
+                    let _ = std::fs::create_dir_all(&dst_dir);
+                    if std::fs::copy(&skill_src, dst_dir.join("SKILL.md")).is_ok() {
+                        println!("      Synced {}", dst_dir.join("SKILL.md").display());
+                    }
+                }
+            }
+        }
+    }
+
+    println!("[4/4] Refreshing daemon & Chrome extension...");
+    if was_running && !cfg!(windows) {
+        let resp = send_control_cmd(tcp_ipc_port, "RELOAD").await.unwrap_or_default();
+        println!("      Daemon reload: {}", resp);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    } else if was_running && cfg!(windows) {
+        let exe_name = "onlydoms.exe";
+        let rebuilt_bin = repo_root.join("mcp-server").join("target").join("release").join(exe_name);
+        if rebuilt_bin.exists() {
+            let _ = std::process::Command::new(&rebuilt_bin)
+                .arg("daemon")
+                .arg("--port")
+                .arg(ws_port.to_string())
+                .arg("--ipc-port")
+                .arg(tcp_ipc_port.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        }
+    }
+
+    if !skip_extension && daemon::is_daemon_running().await {
+        if let Ok(ext_resp) = send_control_cmd(tcp_ipc_port, "RELOAD_EXTENSION").await {
+            println!("      Extension reload: {}", ext_resp);
+        }
+    }
+
+    println!("Update complete.");
+    Ok(())
 }

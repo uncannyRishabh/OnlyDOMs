@@ -160,7 +160,20 @@ pub async fn evaluate_expression(state: SharedHub, tab_id: Option<u64>, params: 
     Ok(res)
 }
 
+async fn ensure_debugger_domain_enabled(state: SharedHub, tab_id: Option<u64>) {
+    let tid = tab_id.unwrap_or(1);
+    let _ = crate::tools::source_harvester::ensure_source_tracking(
+        state,
+        tid,
+        false,
+        false,
+        false,
+    )
+    .await;
+}
+
 pub async fn add_breakpoint(state: SharedHub, tab_id: Option<u64>, params: Value) -> Result<Value, String> {
+    ensure_debugger_domain_enabled(state.clone(), tab_id).await;
     let url_regex = params.get("url_regex").and_then(|v| v.as_str()).unwrap_or(".*");
     let line_number = params.get("line_number").and_then(|v| v.as_u64()).unwrap_or(0);
     
@@ -177,6 +190,7 @@ pub async fn add_breakpoint(state: SharedHub, tab_id: Option<u64>, params: Value
 }
 
 pub async fn pause_execution(state: SharedHub, tab_id: Option<u64>) -> Result<Value, String> {
+    ensure_debugger_domain_enabled(state.clone(), tab_id).await;
     send_cdp_command(state.clone(), tab_id, "Debugger.pause", serde_json::json!({})).await
 }
 

@@ -4,13 +4,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use futures_util::{StreamExt, SinkExt};
 use serde_json::Value;
 use tracing::{info, warn, error};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::tab_registry::TabRegistry;
 use crate::tools::hud_state::AgentTaskState;
 use crate::tools::network_harvester::NetworkHarvester;
+use crate::tools::source_harvester::SourceRegistry;
 use crate::filter::hud_sanitizer::sanitize_extension_payload;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -43,6 +45,7 @@ pub struct HubState {
     pub hud_tasks: HashMap<u64, AgentTaskState>,
     pub hud_broadcast_log: VecDeque<Value>,
     pub network_harvester: NetworkHarvester,
+    pub source_registry: SourceRegistry,
 }
 
 impl HubState {
@@ -59,6 +62,7 @@ impl HubState {
             hud_tasks: HashMap::new(),
             hud_broadcast_log: VecDeque::new(),
             network_harvester: NetworkHarvester::new(),
+            source_registry: SourceRegistry::new(),
         }
     }
 }
@@ -198,6 +202,218 @@ where
     }
 }
 
+const DEFAULT_HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(5);
+const DEFAULT_HEARTBEAT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(12);
+const NO_SESSION_WAIT_ATTEMPTS: usize = 10;
+const LIST_TABS_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub async fn handle_ws_connection<S>(
+    ws_stream: tokio_tungstenite::WebSocketStream<S>,
+    active_port: u16,
+    state_clone: SharedHub,
+    ping_interval: Duration,
+    liveness_timeout: Duration,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    info!("Extension connected to hub on port {}", active_port);
+    let (mut write, mut read) = ws_stream.split();
+
+    let (tx, mut rx) = mpsc::channel::<Value>(100);
+    let current_token = {
+        let mut lock = state_clone.lock().await;
+        lock.conn_token = lock.conn_token.wrapping_add(1);
+        lock.tx = Some(tx.clone());
+        lock.conn_token
+    };
+
+    let last_activity_ms = Arc::new(AtomicU64::new(current_epoch_ms()));
+    let state_for_read = state_clone.clone();
+    let activity_for_read = last_activity_ms.clone();
+
+    let mut write_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            let msg_str = msg.to_string();
+            if write.send(tokio_tungstenite::tungstenite::Message::Text(msg_str)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Keepalive heartbeat ping + liveness watchdog to detect half-open sockets or wedged MV3 workers
+    let ping_tx = tx.clone();
+    let activity_for_ping = last_activity_ms.clone();
+    let mut ping_task = tokio::spawn(async move {
+        let timeout_ms = liveness_timeout.as_millis() as u64;
+        loop {
+            tokio::time::sleep(ping_interval).await;
+            let elapsed_ms = current_epoch_ms().saturating_sub(activity_for_ping.load(Ordering::Relaxed));
+            if elapsed_ms > timeout_ms {
+                warn!(
+                    "Extension heartbeat timed out (no response for {}ms > {}ms); closing stale connection (token {})",
+                    elapsed_ms, timeout_ms, current_token
+                );
+                break;
+            }
+            if ping_tx.send(serde_json::json!({"type": "PING", "id": "keepalive"})).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut read_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = read.next().await {
+            activity_for_read.store(current_epoch_ms(), Ordering::Relaxed);
+            match msg {
+                tokio_tungstenite::tungstenite::Message::Close(_) => break,
+                tokio_tungstenite::tungstenite::Message::Text(text) => {
+                    if let Ok(mut val) = serde_json::from_str::<Value>(&text) {
+                        // Check for unsolicited EVENT / NETWORK_CAPTURE / REPLAY_CURL messages
+                        if let Some(msg_type) = val.get("type").and_then(|t| t.as_str()).map(|s| s.to_string()) {
+                            if msg_type == "NETWORK_CAPTURE" {
+                                let mut lock = state_for_read.lock().await;
+                                lock.network_harvester.ingest_extension_event(&val);
+                                continue;
+                            }
+                            if msg_type == "SOURCE_CATALOG_BATCH" {
+                                let mut lock = state_for_read.lock().await;
+                                lock.source_registry.ingest_catalog_batch(&val);
+                                continue;
+                            }
+                            if msg_type == "TRACE_PAUSED_STACK" {
+                                let mut lock = state_for_read.lock().await;
+                                lock.source_registry.ingest_paused_stack(&val);
+                                continue;
+                            }
+                            if msg_type == "SCRIPT_NETWORK_INITIATOR" {
+                                let mut lock = state_for_read.lock().await;
+                                lock.source_registry.ingest_network_initiator(&val);
+                                continue;
+                            }
+                            if msg_type == "REPLAY_CURL" {
+                                let req_id_str = val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let tab_id = val.get("tabId").or_else(|| val.get("tab_id")).and_then(|t| t.as_u64());
+                                let st = state_for_read.clone();
+                                let reply_tx = tx.clone();
+                                let payload = val.clone();
+                                tokio::spawn(async move {
+                                    let resp = match crate::tools::curl_runner::replay_curl(st, tab_id, payload).await {
+                                        Ok(r) => serde_json::json!({
+                                            "type": "REPLAY_CURL_RESULT",
+                                            "id": req_id_str,
+                                            "result": r
+                                        }),
+                                        Err(e) => serde_json::json!({
+                                            "type": "REPLAY_CURL_RESULT",
+                                            "id": req_id_str,
+                                            "error": e
+                                        }),
+                                    };
+                                    let _ = reply_tx.send(resp).await;
+                                });
+                                continue;
+                            }
+                            if msg_type == "EVENT" {
+                                let event_name = val.get("event").and_then(|e| e.as_str()).unwrap_or("");
+                                let tab_id = val.get("tabId").and_then(|t| t.as_u64()).unwrap_or(0);
+                                let mut lock = state_for_read.lock().await;
+                                match event_name {
+                                    "Page.javascriptDialogOpening" => {
+                                        if let Some(payload) = val.get("payload") {
+                                            let dialog = ActiveDialog {
+                                                tab_id,
+                                                dialog_type: payload.get("type").and_then(|v| v.as_str()).unwrap_or("alert").to_string(),
+                                                message: payload.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                url: payload.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                default_prompt: payload.get("defaultPrompt").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                                                opened_at: current_epoch_ms(),
+                                            };
+                                            lock.active_dialogs.insert(tab_id, dialog);
+                                        }
+                                    }
+                                    "Page.javascriptDialogClosed" => {
+                                        lock.active_dialogs.remove(&tab_id);
+                                    }
+                                    "Target.targetCreated" | "chrome.tabs.onCreated" => {
+                                        let opener_tab_id = val.get("openerTabId").and_then(|o| o.as_u64());
+                                        let url = val.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string();
+                                        let is_popup = val.get("isPopup").and_then(|p| p.as_bool()).unwrap_or(opener_tab_id.is_some());
+                                        if tab_id > 0 {
+                                            lock.spawned_popups.insert(tab_id, SpawnedPopup {
+                                                tab_id,
+                                                opener_tab_id,
+                                                url,
+                                                is_popup,
+                                            });
+                                        }
+                                    }
+                                    "Network.requestWillBeSent"
+                                    | "Network.responseReceived"
+                                    | "NETWORK_CAPTURE" => {
+                                        lock.network_harvester.ingest_extension_event(&val);
+                                    }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                        }
+
+                        // Multi-Layer Agent Blindspot Protection: sanitize extension payload before resolving channel
+                        if let Some(res_field) = val.get_mut("result") {
+                            sanitize_extension_payload(res_field);
+                        }
+
+                        if let Some(id) = val.get("id").and_then(|id| id.as_str()).map(|s| s.to_string()) {
+                            if id == "keepalive" {
+                                continue;
+                            }
+                            let mut lock = state_for_read.lock().await;
+                            if let Some(sender) = lock.pending.remove(&id) {
+                                let _ = sender.send(val);
+                            }
+                        } else if let Some(id_num) = val.get("id").and_then(|id| id.as_u64()) {
+                            let mut lock = state_for_read.lock().await;
+                            if let Some(sender) = lock.pending.remove(&id_num.to_string()) {
+                                let _ = sender.send(val);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = &mut read_task => {},
+        _ = &mut write_task => {},
+        _ = &mut ping_task => {},
+    }
+
+    read_task.abort();
+    write_task.abort();
+    ping_task.abort();
+
+    {
+        let mut lock = state_clone.lock().await;
+        if lock.conn_token == current_token {
+            lock.tx = None;
+            lock.pending.clear();
+            lock.active_dialogs.clear();
+            lock.spawned_popups.clear();
+        }
+    }
+    info!("Extension connection closed (token {})", current_token);
+}
+
 pub async fn start_hub(initial_port: u16, state: SharedHub) {
     let mut candidate_ports = vec![initial_port];
     for p in &[9922, 9222, 9223, 9923, 9224, 9924] {
@@ -265,154 +481,83 @@ pub async fn start_hub(initial_port: u16, state: SharedHub) {
             }
 
             if let Ok(ws_stream) = tokio_tungstenite::accept_async(stream).await {
-                info!("Extension connected to hub on port {}", active_port);
-                let (mut write, mut read) = ws_stream.split();
-
-                let (tx, mut rx) = mpsc::channel::<Value>(100);
-                let current_token = {
-                    let mut lock = state_clone.lock().await;
-                    lock.conn_token = lock.conn_token.wrapping_add(1);
-                    lock.tx = Some(tx.clone());
-                    lock.conn_token
-                };
-
-                let state_for_read = state_clone.clone();
-
-                let write_task = tokio::spawn(async move {
-                    while let Some(msg) = rx.recv().await {
-                        let msg_str = msg.to_string();
-                        if write.send(tokio_tungstenite::tungstenite::Message::Text(msg_str)).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                // Keepalive heartbeat ping task every 15s to keep Chrome MV3 service worker alive
-                let ping_tx = tx.clone();
-                let ping_task = tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(15)).await;
-                        if ping_tx.send(serde_json::json!({"type": "PING", "id": "keepalive"})).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                while let Some(Ok(msg)) = read.next().await {
-                    if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
-                        if let Ok(mut val) = serde_json::from_str::<Value>(&text) {
-                            // Check for unsolicited EVENT / NETWORK_CAPTURE / REPLAY_CURL messages
-                            if let Some(msg_type) = val.get("type").and_then(|t| t.as_str()).map(|s| s.to_string()) {
-                                if msg_type == "NETWORK_CAPTURE" {
-                                    let mut lock = state_for_read.lock().await;
-                                    lock.network_harvester.ingest_extension_event(&val);
-                                    continue;
-                                }
-                                if msg_type == "REPLAY_CURL" {
-                                    let req_id_str = val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    let tab_id = val.get("tabId").or_else(|| val.get("tab_id")).and_then(|t| t.as_u64());
-                                    let st = state_for_read.clone();
-                                    let reply_tx = tx.clone();
-                                    let payload = val.clone();
-                                    tokio::spawn(async move {
-                                        let resp = match crate::tools::curl_runner::replay_curl(st, tab_id, payload).await {
-                                            Ok(r) => serde_json::json!({
-                                                "type": "REPLAY_CURL_RESULT",
-                                                "id": req_id_str,
-                                                "result": r
-                                            }),
-                                            Err(e) => serde_json::json!({
-                                                "type": "REPLAY_CURL_RESULT",
-                                                "id": req_id_str,
-                                                "error": e
-                                            }),
-                                        };
-                                        let _ = reply_tx.send(resp).await;
-                                    });
-                                    continue;
-                                }
-                                if msg_type == "EVENT" {
-                                    let event_name = val.get("event").and_then(|e| e.as_str()).unwrap_or("");
-                                    let tab_id = val.get("tabId").and_then(|t| t.as_u64()).unwrap_or(0);
-                                    let mut lock = state_for_read.lock().await;
-                                    match event_name {
-                                        "Page.javascriptDialogOpening" => {
-                                            if let Some(payload) = val.get("payload") {
-                                                let dialog = ActiveDialog {
-                                                    tab_id,
-                                                    dialog_type: payload.get("type").and_then(|v| v.as_str()).unwrap_or("alert").to_string(),
-                                                    message: payload.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                                    url: payload.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                                    default_prompt: payload.get("defaultPrompt").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                                                    opened_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-                                                };
-                                                lock.active_dialogs.insert(tab_id, dialog);
-                                            }
-                                        }
-                                        "Page.javascriptDialogClosed" => {
-                                            lock.active_dialogs.remove(&tab_id);
-                                        }
-                                        "Target.targetCreated" | "chrome.tabs.onCreated" => {
-                                            let opener_tab_id = val.get("openerTabId").and_then(|o| o.as_u64());
-                                            let url = val.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string();
-                                            let is_popup = val.get("isPopup").and_then(|p| p.as_bool()).unwrap_or(opener_tab_id.is_some());
-                                            if tab_id > 0 {
-                                                lock.spawned_popups.insert(tab_id, SpawnedPopup {
-                                                    tab_id,
-                                                    opener_tab_id,
-                                                    url,
-                                                    is_popup,
-                                                });
-                                            }
-                                        }
-                                        "Network.requestWillBeSent"
-                                        | "Network.responseReceived"
-                                        | "NETWORK_CAPTURE" => {
-                                            lock.network_harvester.ingest_extension_event(&val);
-                                        }
-                                        _ => {}
-                                    }
-                                    continue;
-                                }
-                            }
-
-                            // Multi-Layer Agent Blindspot Protection: sanitize extension payload before resolving channel
-                            if let Some(res_field) = val.get_mut("result") {
-                                sanitize_extension_payload(res_field);
-                            }
-
-                            if let Some(id) = val.get("id").and_then(|id| id.as_str()).map(|s| s.to_string()) {
-                                if id == "keepalive" {
-                                    continue;
-                                }
-                                let mut lock = state_for_read.lock().await;
-                                if let Some(sender) = lock.pending.remove(&id) {
-                                    let _ = sender.send(val);
-                                }
-                            } else if let Some(id_num) = val.get("id").and_then(|id| id.as_u64()) {
-                                let mut lock = state_for_read.lock().await;
-                                if let Some(sender) = lock.pending.remove(&id_num.to_string()) {
-                                    let _ = sender.send(val);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                {
-                    let mut lock = state_clone.lock().await;
-                    if lock.conn_token == current_token {
-                        lock.tx = None;
-                        lock.pending.clear();
-                        lock.active_dialogs.clear();
-                        lock.spawned_popups.clear();
-                    }
-                }
-                write_task.abort();
-                ping_task.abort();
-                info!("Extension connection closed (token {})", current_token);
+                handle_ws_connection(
+                    ws_stream,
+                    active_port,
+                    state_clone,
+                    DEFAULT_HEARTBEAT_PING_INTERVAL,
+                    DEFAULT_HEARTBEAT_LIVENESS_TIMEOUT,
+                )
+                .await;
             }
         });
+    }
+}
+
+async fn dispatch_hub_request(
+    state: SharedHub,
+    cmd_type: &str,
+    mut msg: Value,
+) -> Result<Value, String> {
+    let mut lock = state.lock().await;
+    let mut wait_count = 0;
+    while lock.tx.is_none() && wait_count < NO_SESSION_WAIT_ATTEMPTS {
+        drop(lock);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        lock = state.lock().await;
+        wait_count += 1;
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let conn_token = lock.conn_token;
+    let tx = match &lock.tx {
+        Some(tx) => tx.clone(),
+        None => return Err("No active browser session detected. Please ensure the OnlyDOMs Chrome extension is installed, enabled, and connected.".into()),
+    };
+    let (resp_tx, resp_rx) = oneshot::channel::<Value>();
+    lock.pending.insert(id.clone(), resp_tx);
+    drop(lock);
+
+    if let Some(obj) = msg.as_object_mut() {
+        obj.insert("id".to_string(), Value::String(id.clone()));
+    }
+
+    if tx.send(msg).await.is_err() {
+        let mut lock = state.lock().await;
+        lock.pending.remove(&id);
+        if lock.conn_token == conn_token {
+            lock.tx = None;
+            lock.pending.clear();
+        }
+        return Err("Failed to send command to browser".into());
+    }
+
+    let timeout_dur = if cmd_type == "LIST_TABS" {
+        LIST_TABS_TIMEOUT
+    } else {
+        DEFAULT_COMMAND_TIMEOUT
+    };
+
+    match tokio::time::timeout(timeout_dur, resp_rx).await {
+        Ok(Ok(mut val)) => {
+            if let Some(err) = val.get("error") {
+                let err_str = err.as_str().map(|s| s.to_string()).unwrap_or_else(|| err.to_string());
+                Err(err_str)
+            } else if let Some(res) = val.get_mut("result") {
+                let mut taken = res.take();
+                // Always run application-layer HUD blindspot filter before returning to any tool caller
+                sanitize_extension_payload(&mut taken);
+                Ok(taken)
+            } else {
+                Ok(Value::Null)
+            }
+        }
+        Ok(Err(_)) => Err("Connection lost while waiting for browser response".into()),
+        Err(_) => {
+            let mut lock = state.lock().await;
+            lock.pending.remove(&id);
+            Err("Request timed out waiting for browser response".into())
+        }
     }
 }
 
@@ -423,27 +568,8 @@ pub async fn send_hub_command(
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    let mut lock = state.lock().await;
-    let mut wait_count = 0;
-    while lock.tx.is_none() && wait_count < 35 {
-        drop(lock);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        lock = state.lock().await;
-        wait_count += 1;
-    }
-
-    let id = uuid::Uuid::new_v4().to_string();
-    let tx = match &lock.tx {
-        Some(tx) => tx.clone(),
-        None => return Err("No active browser session detected. Please ensure the OnlyDOMs Chrome extension is installed, enabled, and connected.".into()),
-    };
-    let (resp_tx, resp_rx) = oneshot::channel::<Value>();
-    lock.pending.insert(id.clone(), resp_tx);
-    drop(lock);
-
     let mut msg = serde_json::json!({
         "type": cmd_type,
-        "id": id,
     });
 
     if let Some(tid) = tab_id {
@@ -463,27 +589,32 @@ pub async fn send_hub_command(
         }
     }
 
-    if tx.send(msg).await.is_err() {
-        return Err("Failed to send command to browser".into());
+    dispatch_hub_request(state, cmd_type, msg).await
+}
+
+pub async fn send_cdp_command_with_session(
+    state: SharedHub,
+    tab_id: Option<u64>,
+    session_id: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let mut msg = serde_json::json!({
+        "type": "CDP_CMD",
+        "method": method,
+        "params": params
+    });
+
+    if let Some(tid) = tab_id {
+        msg.as_object_mut().unwrap().insert("tabId".to_string(), Value::Number(tid.into()));
+    }
+    if let Some(sid) = session_id {
+        if !sid.trim().is_empty() {
+            msg.as_object_mut().unwrap().insert("sessionId".to_string(), Value::String(sid.to_string()));
+        }
     }
 
-    match tokio::time::timeout(Duration::from_secs(30), resp_rx).await {
-        Ok(Ok(mut val)) => {
-            if let Some(err) = val.get("error") {
-                let err_str = err.as_str().map(|s| s.to_string()).unwrap_or_else(|| err.to_string());
-                Err(err_str)
-            } else if let Some(res) = val.get_mut("result") {
-                let mut taken = res.take();
-                // Always run application-layer HUD blindspot filter before returning to any tool caller
-                sanitize_extension_payload(&mut taken);
-                Ok(taken)
-            } else {
-                Ok(Value::Null)
-            }
-        }
-        Ok(Err(_)) => Err("Connection lost while waiting for browser response".into()),
-        Err(_) => Err("Request timed out waiting for browser response".into())
-    }
+    dispatch_hub_request(state, "CDP_CMD", msg).await
 }
 
 pub async fn send_cdp_command(

@@ -3,142 +3,157 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>OnlyDOMs Browser Control</title>
+  <meta name="color-scheme" content="light dark">
+  <title>OnlyDOMs Control Center</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
   <div class="app-layout">
-    <!-- Header: Branding & Live Connection Status -->
     <header class="app-header">
       <div class="brand">
-        <span class="brand-badge">⚡</span>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="3.5" width="15" height="13" rx="2"/>
+            <path d="M2.5 7.5h15M6.5 11l2 2-2 2M10.5 14h3"/>
+          </svg>
+        </span>
         <div class="brand-meta">
           <h1 class="brand-title">OnlyDOMs</h1>
-          <span class="brand-tagline">Autonomous Browser Control</span>
+          <span class="brand-subtitle">Browser Relay</span>
         </div>
       </div>
       <div id="connectionPill" class="connection-badge status-disconnected" title="Daemon WebSocket Status">
-        <span class="ping-dot"></span>
+        <span class="ping-dot" aria-hidden="true"></span>
         <span id="connectionText" class="connection-label">Checking...</span>
       </div>
     </header>
 
     <main class="app-main">
-      <!-- Active Agent Sessions Section -->
+      <!-- Active Agent Leases -->
       <section class="panel" id="sessionsCard" aria-labelledby="sessionsTitle">
         <div class="panel-header">
           <div class="panel-heading">
-            <span class="panel-icon" aria-hidden="true">🤖</span>
-            <h2 id="sessionsTitle" class="panel-title">Active Agent Leases</h2>
+            <h2 id="sessionsTitle" class="panel-title">Active Leases</h2>
             <span id="sessionCountBadge" class="counter-badge">0 active</span>
           </div>
-          <button id="emergencyDetachBtn" class="btn btn-danger btn-xs" disabled title="Instantly revoke debugger access and detach all agents">
-            🚨 Detach All
+          <button type="button" id="emergencyDetachBtn" class="btn btn-danger btn-xs" disabled title="Revoke debugger access and detach all agents">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 2.5H4.5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2H9M11 11l3-3-3-3M6 8h8"/>
+            </svg>
+            <span>Detach All</span>
           </button>
         </div>
 
         <div id="sessionsList" class="sessions-stream" role="region" aria-live="polite">
           <div class="empty-state">
-            <span class="empty-icon" aria-hidden="true">🍃</span>
-            <p class="empty-title">No Active Leases</p>
-            <p class="empty-desc">Agents lease tabs dynamically on demand when executing browser tools.</p>
+            <p class="empty-title">No active tab leases</p>
+            <p class="empty-desc">Tabs are leased automatically when an agent executes a browser tool.</p>
           </div>
         </div>
       </section>
 
-      <!-- Site Blacklist Policy Section -->
+      <!-- Site Policy Blacklist -->
       <section class="panel" id="blacklistCard" aria-labelledby="blacklistTitle">
         <div class="panel-header">
           <div class="panel-heading">
-            <span class="panel-icon" aria-hidden="true">🛡️</span>
-            <h2 id="blacklistTitle" class="panel-title">Site Policy Blacklist</h2>
+            <h2 id="blacklistTitle" class="panel-title">Site Blacklist</h2>
             <span id="blockedCountBadge" class="counter-badge">0 blocked</span>
           </div>
-          <button id="clearAllBtn" class="btn btn-ghost btn-xs" style="display: none;" title="Clear all blocked URL patterns">
+          <button type="button" id="clearAllBtn" class="btn btn-ghost btn-xs" hidden title="Remove all blocked URL patterns">
             Clear All
           </button>
         </div>
 
         <p class="panel-description">
-          Restricted domains &amp; URL patterns agents are strictly prohibited from inspecting or interacting with.
+          Domains and URL prefixes restricted from agent inspection or debugger attachment.
         </p>
 
-        <!-- Pattern Add Input Form -->
-        <form id="addPatternForm" class="add-pattern-form">
+        <form id="addPatternForm" class="add-pattern-form" novalidate>
+          <label for="patternInput" class="visually-hidden">Domain or URL pattern to block</label>
           <div class="input-shell">
-            <span class="input-prefix-icon" aria-hidden="true">🚫</span>
-            <input 
-              type="text" 
-              id="patternInput" 
-              class="pattern-field" 
-              placeholder="e.g. *.bank.com, facebook.com" 
-              autocomplete="off" 
+            <svg class="input-prefix-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="6"/>
+              <path d="M3.75 3.75l8.5 8.5"/>
+            </svg>
+            <input
+              type="text"
+              id="patternInput"
+              class="pattern-field"
+              placeholder="*.bank.com, facebook.com"
+              autocomplete="off"
               spellcheck="false"
-              aria-label="Domain or URL pattern to block"
             />
           </div>
           <button type="submit" id="addPatternBtn" class="btn btn-primary">
             Block
           </button>
         </form>
-        <div id="inputError" class="validation-message" style="display: none;" role="alert"></div>
+        <div id="inputError" class="validation-message" hidden role="alert"></div>
 
-        <!-- Interactive Syntax Chips -->
-        <div class="syntax-chips-row" aria-label="Quick syntax templates">
-          <button type="button" class="syntax-chip" data-template="*.example.com" title="Click to fill wildcard pattern">
-            Wildcard: <code>*.bank.com</code>
+        <div class="syntax-chips-row" aria-label="Quick pattern templates">
+          <button type="button" class="syntax-chip" data-template="*.example.com" title="Insert wildcard template">
+            Wildcard <code>*.domain</code>
           </button>
-          <button type="button" class="syntax-chip" data-template="facebook.com" title="Click to fill exact domain">
-            Exact: <code>domain.com</code>
+          <button type="button" class="syntax-chip" data-template="facebook.com" title="Insert exact domain template">
+            Exact <code>domain.com</code>
           </button>
-          <button type="button" class="syntax-chip" data-template="https://corp.internal/" title="Click to fill URL prefix">
-            Prefix: <code>https://corp/</code>
+          <button type="button" class="syntax-chip" data-template="https://corp.internal/" title="Insert URL prefix template">
+            Prefix <code>https://...</code>
           </button>
         </div>
 
-        <!-- Blacklist List -->
-        <div id="blacklistContainer" class="blacklist-stream" role="region" aria-live="polite">
-          <!-- Populated dynamically -->
-        </div>
+        <div id="blacklistContainer" class="blacklist-stream" role="region" aria-live="polite"></div>
       </section>
     </main>
 
-    <!-- Footer: Port Hub & Power-User Settings -->
     <footer class="app-footer">
-      <div class="footer-status-row">
-        <div class="daemon-info">
-          <span class="daemon-label">Daemon Relay:</span>
-          <code id="activePortNumber" class="daemon-port">Port 9222</code>
-        </div>
-        <button id="toggleSettingsBtn" class="settings-toggle-btn" type="button" aria-expanded="false" aria-controls="settingsDrawer">
-          <span>⚙️ Port Config</span>
-          <span class="chevron-arrow">▾</span>
-        </button>
-      </div>
+      <details id="settingsDisclosure" class="port-disclosure">
+        <summary class="footer-status-row">
+          <span class="daemon-info">
+            <span class="daemon-label">Relay Endpoint</span>
+            <code id="activePortNumber" class="daemon-port">Port 9222</code>
+          </span>
+          <span class="settings-toggle-label">
+            <span>Port Config</span>
+            <svg class="chevron-arrow" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6l4 4 4-4"/>
+            </svg>
+          </span>
+        </summary>
 
-      <!-- Settings Disclosure Drawer -->
-      <div id="settingsDrawer" class="settings-drawer" style="display: none;">
         <div class="settings-drawer-inner">
-          <label for="customPortInput" class="settings-field-label">Custom Relay Port:</label>
+          <label for="customPortInput" class="settings-field-label">Custom Relay Port</label>
           <div class="settings-input-group">
-            <input 
-              type="number" 
-              id="customPortInput" 
-              class="settings-port-field" 
-              placeholder="9222" 
-              min="1024" 
-              max="65535" 
+            <input
+              type="number"
+              id="customPortInput"
+              class="settings-port-field"
+              placeholder="9222"
+              min="1024"
+              max="65535"
             />
             <button id="savePortBtn" class="btn btn-secondary btn-sm" type="button">Connect</button>
           </div>
-          <div class="settings-tip">Automated candidate scan: 9222, 9922, 9223, 9923, 9224, 9924</div>
+          <p class="settings-tip">Auto-scan candidates: 9222, 9922, 9223, 9923, 9224, 9924</p>
         </div>
-      </div>
-
-      <!-- Floating Feedback Toast -->
-      <div id="statusToast" class="feedback-toast" style="display: none;" role="status"></div>
+      </details>
     </footer>
   </div>
+
+  <!-- Confirmation Dialog for Clearing Blacklist -->
+  <dialog id="confirmClearDialog" class="confirm-dialog" closedby="any" aria-labelledby="confirmClearTitle">
+    <form method="dialog" class="confirm-dialog-form">
+      <h2 id="confirmClearTitle" class="confirm-dialog-title">Clear site blacklist?</h2>
+      <p id="confirmClearDesc" class="confirm-dialog-desc"></p>
+      <div class="confirm-dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-secondary btn-sm">Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-danger btn-sm">Clear All</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Non-intrusive Status Toast -->
+  <div id="statusToast" class="feedback-toast" popover="manual" role="status"></div>
 
   <script src="popup.js"></script>
 </body>

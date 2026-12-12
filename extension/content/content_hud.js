@@ -1,22 +1,19 @@
 /**
  * OnlyDOMs Top-Layer Agent HUD (<mcp-agent-hud>)
- * Master Specification § 1, § 2, § 3, § 4, § 6
- * Modern Web Guidance & Award-Grade Developer UX:
- * - Drag & drop repositioning anywhere on screen with dedicated grip handle & viewport clamping
- * - Accordion-expandable telemetry items showing Intent, Agent Request, Browser Response, and subtle Rust token sanitization footnote
- * - Strict hit-test safety: zero unclickable background elements upon dismissal/timeout
- * - Streamlined UI with reclaimed negative space (removed bloated hero card, slim 34px header)
- * - 100% SVG iconography replacing all emojis
- * - Clean typographical hierarchy with zero rainbow-pill clutter
- * - Automatic downward/upward drawer flipping based on viewport position
- * - Closed Shadow DOM isolation with zero page query leakage
- * - Multi-tier semantic design tokens with dark glassmorphism
+ *
+ * Architecture & Modern Web Guidance compliance:
+ * - Strict per-tab injection & 5s post-task removal lifecycle
+ * - CSS-driven pointer-events gating (eliminates stale inline hit-test passthrough)
+ * - Closed Shadow DOM with @layer cascade, rem typography, and forced-colors support
+ * - Native <details>/<summary> exclusive accordions with ::details-content transitions
+ * - Accessible role="tablist"/role="tab"/role="tabpanel" with border-underline indicator
+ * - Pointer-capture + keyboard arrow-key draggable handle with live-region announcements
+ * - Top-layer [popover="manual"] with @starting-style and transition-behavior: allow-discrete
  */
 
 (() => {
     if (window !== window.top) return;
 
-    // Immediately clean up any legacy banner elements if present
     const removeLegacyBanners = () => {
         const legacy = document.getElementById("onlydoms-banner-host");
         if (legacy && legacy.parentNode) {
@@ -33,12 +30,10 @@
     const HUD_TAG = "mcp-agent-hud";
     const HUD_ID = "__mcp_agent_hud_host__";
     const HUD_ATTR = "data-mcp-internal-ignore";
-    const AUTO_HIDE_DELAY_MS = 6000;
-    const UNPIN_HIDE_DELAY_MS = 1200;
-    const UNMOUNT_ANIM_MS = 200;
+    const AUTO_HIDE_DELAY_MS = 5000;
+    const UNMOUNT_ANIM_MS = 180;
     const STORAGE_KEY_POS = "__onlydoms_hud_pos__";
 
-    // Register Custom Element <mcp-agent-hud> if needed
     try {
         if (typeof customElements !== "undefined" && !customElements.get(HUD_TAG)) {
             class McpAgentHudElement extends HTMLElement {}
@@ -46,7 +41,6 @@
         }
     } catch (_) {}
 
-    // Clean up any stale host
     const existingHost = document.getElementById(HUD_ID);
     if (existingHost && existingHost.parentNode) {
         existingHost.parentNode.removeChild(existingHost);
@@ -57,9 +51,11 @@
     host.setAttribute(HUD_ATTR, "true");
     host.setAttribute("popover", "manual");
 
-    // Host initial style
     host.style.setProperty("all", "initial", "important");
     host.style.setProperty("position", "fixed", "important");
+    host.style.setProperty("inset", "0", "important");
+    host.style.setProperty("width", "0", "important");
+    host.style.setProperty("height", "0", "important");
     host.style.setProperty("margin", "0", "important");
     host.style.setProperty("padding", "0", "important");
     host.style.setProperty("border", "none", "important");
@@ -69,907 +65,1033 @@
     host.style.setProperty("pointer-events", "none", "important");
     host.style.setProperty("display", "none", "important");
 
-    // Closed Shadow DOM
     const shadow = host.attachShadow({ mode: "closed" });
 
-    // Inline SVG Icon Library (100% vector, zero emojis)
+    // Monochrome 1.5px-stroke SVG icons (decorative, marked aria-hidden)
     const ICONS = {
-        grip: `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><circle cx="5" cy="3.5" r="1.2"/><circle cx="11" cy="3.5" r="1.2"/><circle cx="5" cy="8" r="1.2"/><circle cx="11" cy="8" r="1.2"/><circle cx="5" cy="12.5" r="1.2"/><circle cx="11" cy="12.5" r="1.2"/></svg>`,
-        telemetry: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5l3.5 3.5L2 11.5M7 11.5h7"/></svg>`,
-        network: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h10M10.5 2.5l2.5 2.5-2.5 2.5M13 11H3M5.5 13.5L3 11l2.5-2.5"/></svg>`,
-        copy: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M3 11V3h8"/></svg>`,
-        detach: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2H4a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h5M11 11l3-3-3-3M6 8h8"/></svg>`,
-        pin: `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g transform="rotate(45 12 12)"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></g></svg>`,
-        chevron: `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>`,
+        grip: `<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="3.5" r="1.15"/><circle cx="10.5" cy="3.5" r="1.15"/><circle cx="5.5" cy="8" r="1.15"/><circle cx="10.5" cy="8" r="1.15"/><circle cx="5.5" cy="12.5" r="1.15"/><circle cx="10.5" cy="12.5" r="1.15"/></svg>`,
+        telemetry: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l-3.5 3.5M7.5 11.5h6"/></svg>`,
+        network: `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h10M10.5 2.5 13 5l-2.5 2.5M13 11H3M5.5 13.5 3 11l2.5-2.5"/></svg>`,
+        copy: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3 10.5v-7A1.5 1.5 0 0 1 4.5 2h7"/></svg>`,
+        detach: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2.5H4.5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2H9M11 11l3-3-3-3M6 8h8"/></svg>`,
+        pin: `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g transform="rotate(40 12 12)"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></g></svg>`,
+        chevron: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>`,
         close: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>`,
-        check: `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`,
+        check: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`,
+        alert: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 5.2v3.3M8 11h.01"/></svg>`,
+        pulse: `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 8h2.8l1.7-4.5 3.2 9L11.2 8h3.3"/></svg>`,
         info: `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7v4M8 5h.01"/></svg>`,
-        arrowRight: `<svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3l5 5-5 5"/></svg>`
+        arrowRight: `<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>`
     };
 
     const styleEl = document.createElement("style");
     styleEl.textContent = `
-        :host {
-            all: initial !important;
-            position: fixed !important;
-            z-index: 2147483647 !important;
-            pointer-events: none !important;
-            margin: 0 !important;
-            padding: 0 !important;
-            border: none !important;
-            background: transparent !important;
-            overflow: visible !important;
-            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Geist", "Inter", "Segoe UI", Roboto, sans-serif !important;
-            color: #f8fafc !important;
-            -webkit-font-smoothing: antialiased !important;
-            color-scheme: dark !important;
-        }
+        @layer reset, base, components;
 
-        /* Strict popover-open gating: when closed, completely remove from layout & pointer events */
-        :host([popover]:popover-open) {
-            display: block !important;
-        }
+        @layer reset {
+            :host {
+                all: initial !important;
+                position: fixed !important;
+                inset: 0 !important;
+                width: 0 !important;
+                height: 0 !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                border: none !important;
+                background: transparent !important;
+                overflow: visible !important;
+                z-index: 2147483647 !important;
+                pointer-events: none !important;
+                font-size: 16px !important;
+                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif !important;
+                line-height: 1.45 !important;
+                color-scheme: dark !important;
+                -webkit-font-smoothing: antialiased !important;
 
-        :host(:not(:popover-open)),
-        :host([data-hidden="true"]),
-        .hud-root:not(.mounted),
-        .hud-root.unmounting {
-            display: none !important;
-            visibility: hidden !important;
-            pointer-events: none !important;
-            opacity: 0 !important;
-        }
+                /* Neutral Graphite Semantic Tokens (no neon-indigo/cyan cliches) */
+                --hud-bg-base: #141518;
+                --hud-bg-surface: #1b1d22;
+                --hud-bg-elevated: #23262d;
+                --hud-bg-inset: #0e0f12;
+                --hud-border: rgba(255, 255, 255, 0.11);
+                --hud-border-strong: rgba(255, 255, 255, 0.22);
+                --hud-text-primary: #f4f4f5;
+                --hud-text-secondary: #b4b8c0;
+                --hud-text-muted: #7c828d;
+                --hud-accent: #60a5fa;
+                --hud-accent-bg: rgba(96, 165, 250, 0.14);
+                --hud-success: #34d399;
+                --hud-success-bg: rgba(52, 211, 153, 0.14);
+                --hud-danger: #f87171;
+                --hud-danger-bg: rgba(248, 113, 113, 0.14);
+                --hud-warn: #fbbf24;
+                --hud-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+                --hud-shadow: 0 12px 32px -4px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.35);
+            }
 
-        :host([data-mcp-cloaked="true"]),
-        :host(.cloaked),
-        .hud-root.cloaked,
-        .hud-root.cloaked * {
-            display: none !important;
-            visibility: hidden !important;
-            opacity: 0 !important;
-            pointer-events: none !important;
-        }
-
-        * {
-            box-sizing: border-box !important;
-        }
-
-        /* Root flex container: fixed position, driven by draggable left/top */
-        .hud-root {
-            position: fixed !important;
-            z-index: 2147483647 !important;
-            pointer-events: none !important;
-            display: flex !important;
-            flex-direction: column !important;
-            align-items: flex-end !important;
-            gap: 8px !important;
-            margin: 0 !important;
-            padding: 0 !important;
-            will-change: transform, opacity, left, top !important;
-            opacity: 0;
-            transform: translate3d(0, 8px, 0) scale(0.97);
-            transition:
-                opacity 220ms cubic-bezier(0.16, 1, 0.3, 1),
-                transform 220ms cubic-bezier(0.16, 1, 0.3, 1) !important;
-        }
-
-        .hud-root.flip-down {
-            flex-direction: column-reverse !important;
-        }
-
-        .hud-root.mounted {
-            opacity: 1 !important;
-            transform: translate3d(0, 0, 0) scale(1) !important;
-        }
-
-        .hud-root.unmounting {
-            opacity: 0 !important;
-            transform: translate3d(0, 6px, 0) scale(0.97) !important;
-            transition: opacity 160ms ease, transform 160ms ease !important;
-        }
-
-        /* -------------------------------------------------------------
-           Expandable Telemetry & cURL Drawer
-        ------------------------------------------------------------- */
-        .hud-drawer {
-            pointer-events: none !important;
-            width: 440px !important;
-            max-width: calc(100vw - 28px) !important;
-            height: 380px !important;
-            max-height: calc(100vh - 100px) !important;
-            background: rgba(10, 14, 23, 0.96) !important;
-            backdrop-filter: blur(24px) saturate(190%) !important;
-            -webkit-backdrop-filter: blur(24px) saturate(190%) !important;
-            border: 1px solid rgba(255, 255, 255, 0.10) !important;
-            border-radius: 14px !important;
-            box-shadow:
-                0 20px 50px -6px rgba(0, 0, 0, 0.75),
-                0 0 0 1px rgba(255, 255, 255, 0.04) inset,
-                0 2px 4px rgba(0, 0, 0, 0.4) !important;
-            display: none !important;
-            flex-direction: column !important;
-            overflow: hidden !important;
-            transform-origin: bottom right !important;
-            transform: translate3d(0, 8px, 0) scale(0.97) !important;
-            opacity: 0 !important;
-            transition:
-                display 200ms allow-discrete,
-                opacity 200ms cubic-bezier(0.16, 1, 0.3, 1),
-                transform 200ms cubic-bezier(0.16, 1, 0.3, 1) !important;
-        }
-
-        .hud-root.flip-down .hud-drawer {
-            transform-origin: top right !important;
-            transform: translate3d(0, -8px, 0) scale(0.97) !important;
-        }
-
-        .hud-drawer.open {
-            display: flex !important;
-            opacity: 1 !important;
-            transform: translate3d(0, 0, 0) scale(1) !important;
-            pointer-events: auto !important;
-
-            @starting-style {
-                opacity: 0;
-                transform: translate3d(0, 8px, 0) scale(0.97);
+            button, summary, details, div, span, pre, code {
+                box-sizing: border-box;
             }
         }
 
-        /* Slim 34px Header */
-        .drawer-header {
-            display: flex !important;
-            align-items: center !important;
-            justify-content: space-between !important;
-            height: 38px !important;
-            padding: 0 10px !important;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
-            background: rgba(255, 255, 255, 0.02) !important;
-            gap: 8px !important;
-            flex-shrink: 0 !important;
-        }
-
-        .drawer-header-left {
-            display: flex !important;
-            align-items: center !important;
-            gap: 6px !important;
-        }
-
-        .drawer-tabs {
-            display: flex !important;
-            gap: 3px !important;
-            background: rgba(0, 0, 0, 0.4) !important;
-            padding: 2px !important;
-            border-radius: 7px !important;
-            border: 1px solid rgba(255, 255, 255, 0.06) !important;
-        }
-
-        .drawer-tab-btn {
-            all: unset !important;
-            cursor: pointer !important;
-            font-size: 11px !important;
-            font-weight: 600 !important;
-            padding: 3px 8px !important;
-            border-radius: 5px !important;
-            color: #94a3b8 !important;
-            display: flex !important;
-            align-items: center !important;
-            gap: 5px !important;
-            transition: background 150ms ease, color 150ms ease !important;
-        }
-
-        .drawer-tab-btn:hover {
-            color: #f1f5f9 !important;
-            background: rgba(255, 255, 255, 0.06) !important;
-        }
-
-        .drawer-tab-btn.active {
-            background: rgba(56, 189, 248, 0.16) !important;
-            color: #7dd3fc !important;
-        }
-
-        .tab-count-badge {
-            font-size: 10px !important;
-            color: inherit !important;
-            opacity: 0.8 !important;
-        }
-
-        .drawer-header-right {
-            display: flex !important;
-            align-items: center !important;
-            gap: 4px !important;
-        }
-
-        .icon-action-btn {
-            all: unset !important;
-            cursor: pointer !important;
-            width: 24px !important;
-            height: 24px !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            border-radius: 5px !important;
-            color: #94a3b8 !important;
-            transition: background 150ms ease, color 150ms ease !important;
-        }
-
-        .icon-action-btn:hover {
-            color: #ffffff !important;
-            background: rgba(255, 255, 255, 0.08) !important;
-        }
-
-        .icon-action-btn.danger:hover {
-            color: #f43f5e !important;
-            background: rgba(244, 63, 94, 0.15) !important;
-        }
-
-        /* Slim Single-Line Status Sub-Bar */
-        .drawer-sub-bar {
-            display: flex !important;
-            align-items: center !important;
-            justify-content: space-between !important;
-            padding: 5px 12px !important;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.05) !important;
-            background: rgba(0, 0, 0, 0.25) !important;
-            font-size: 11px !important;
-            color: #94a3b8 !important;
-            flex-shrink: 0 !important;
-        }
-
-        .sub-bar-tab-title {
-            color: #e2e8f0 !important;
-            font-weight: 500 !important;
-            white-space: nowrap !important;
-            overflow: hidden !important;
-            text-overflow: ellipsis !important;
-            max-width: 280px !important;
-        }
-
-        .sub-bar-status {
-            display: flex !important;
-            align-items: center !important;
-            gap: 5px !important;
-            font-size: 10.5px !important;
-            font-weight: 600 !important;
-            color: #38bdf8 !important;
-        }
-
-        .sub-bar-status.completed {
-            color: #34d399 !important;
-        }
-
-        .sub-bar-status.error {
-            color: #f87171 !important;
-        }
-
-        /* Scrollable Telemetry Stream */
-        .drawer-body {
-            flex: 1 1 auto !important;
-            min-height: 0 !important;
-            overflow-y: auto !important;
-            overscroll-behavior: contain !important;
-            padding: 8px 10px !important;
-            display: flex !important;
-            flex-direction: column !important;
-            gap: 6px !important;
-            font-size: 11.5px !important;
-            scrollbar-width: thin !important;
-            scrollbar-color: rgba(255, 255, 255, 0.15) transparent !important;
-        }
-
-        .drawer-body::-webkit-scrollbar {
-            width: 5px !important;
-        }
-
-        .drawer-body::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.15) !important;
-            border-radius: 999px !important;
-        }
-
-        /* -------------------------------------------------------------
-           Accordion Telemetry Cards
-        ------------------------------------------------------------- */
-        .accordion-item {
-            flex-shrink: 0 !important;
-            border-radius: 8px !important;
-            background: rgba(255, 255, 255, 0.03) !important;
-            border: 1px solid rgba(255, 255, 255, 0.06) !important;
-            display: flex !important;
-            flex-direction: column !important;
-            overflow: hidden !important;
-            transition: background 150ms ease, border-color 150ms ease !important;
-        }
-
-        .accordion-item:hover {
-            background: rgba(255, 255, 255, 0.05) !important;
-            border-color: rgba(255, 255, 255, 0.1) !important;
-        }
-
-        .accordion-item.expanded {
-            background: rgba(255, 255, 255, 0.05) !important;
-            border-color: rgba(56, 189, 248, 0.3) !important;
-        }
-
-        .accordion-header {
-            display: flex !important;
-            align-items: center !important;
-            justify-content: space-between !important;
-            padding: 7px 9px !important;
-            cursor: pointer !important;
-            user-select: none !important;
-            gap: 8px !important;
-        }
-
-        .accordion-title-group {
-            display: flex !important;
-            align-items: center !important;
-            gap: 7px !important;
-            overflow: hidden !important;
-            min-width: 0 !important;
-            flex: 1 !important;
-        }
-
-        .accordion-chevron {
-            font-size: 10px !important;
-            color: #64748b !important;
-            transition: transform 180ms ease, color 150ms ease !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            flex-shrink: 0 !important;
-        }
-
-        .accordion-item.expanded .accordion-chevron {
-            transform: rotate(90deg) !important;
-            color: #38bdf8 !important;
-        }
-
-        .step-index-label {
-            font-size: 10.5px !important;
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            color: #64748b !important;
-            flex-shrink: 0 !important;
-        }
-
-        .tool-name-label {
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            font-size: 11px !important;
-            font-weight: 600 !important;
-            color: #93c5fd !important;
-            white-space: nowrap !important;
-            overflow: hidden !important;
-            text-overflow: ellipsis !important;
-        }
-
-        .cmd-preview-label {
-            font-size: 11px !important;
-            color: #94a3b8 !important;
-            white-space: nowrap !important;
-            overflow: hidden !important;
-            text-overflow: ellipsis !important;
-            flex: 1 !important;
-        }
-
-        .accordion-meta {
-            display: flex !important;
-            align-items: center !important;
-            gap: 6px !important;
-            font-size: 10.5px !important;
-            color: #64748b !important;
-            flex-shrink: 0 !important;
-        }
-
-        .latency-tag {
-            font-size: 10px !important;
-            color: #94a3b8 !important;
-        }
-
-        /* Expanded Accordion Body */
-        .accordion-content {
-            display: none !important;
-            padding: 8px 10px 10px !important;
-            border-top: 1px solid rgba(255, 255, 255, 0.05) !important;
-            background: rgba(0, 0, 0, 0.3) !important;
-            flex-direction: column !important;
-            gap: 7px !important;
-            font-size: 11px !important;
-            max-height: 280px !important;
-            overflow-y: auto !important;
-            overscroll-behavior: contain !important;
-            scrollbar-width: thin !important;
-            scrollbar-color: rgba(255, 255, 255, 0.2) transparent !important;
-        }
-
-        .accordion-content::-webkit-scrollbar {
-            width: 5px !important;
-        }
-
-        .accordion-content::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.2) !important;
-            border-radius: 4px !important;
-        }
-
-        .accordion-item.expanded .accordion-content {
-            display: flex !important;
-        }
-
-        .detail-section {
-            display: flex !important;
-            flex-direction: column !important;
-            gap: 3px !important;
-        }
-
-        .detail-heading {
-            font-size: 10px !important;
-            font-weight: 700 !important;
-            text-transform: uppercase !important;
-            letter-spacing: 0.04em !important;
-            color: #94a3b8 !important;
-            display: flex !important;
-            align-items: center !important;
-            justify-content: space-between !important;
-        }
-
-        .detail-copy-btn {
-            all: unset !important;
-            cursor: pointer !important;
-            font-size: 10px !important;
-            color: #38bdf8 !important;
-            padding: 1px 4px !important;
-            border-radius: 3px !important;
-            transition: background 150ms ease !important;
-        }
-
-        .detail-copy-btn:hover {
-            background: rgba(56, 189, 248, 0.15) !important;
-        }
-
-        .code-block {
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            font-size: 10.5px !important;
-            color: #cbd5e1 !important;
-            background: rgba(0, 0, 0, 0.45) !important;
-            border: 1px solid rgba(255, 255, 255, 0.06) !important;
-            padding: 6px 8px !important;
-            border-radius: 5px !important;
-            white-space: pre-wrap !important;
-            word-break: break-word !important;
-            overflow-wrap: anywhere !important;
-            line-height: 1.4 !important;
-            max-height: 140px !important;
-            overflow: auto !important;
-            overscroll-behavior: contain !important;
-            scrollbar-width: thin !important;
-            scrollbar-color: rgba(255, 255, 255, 0.2) transparent !important;
-        }
-
-        .code-block::-webkit-scrollbar {
-            width: 5px !important;
-            height: 5px !important;
-        }
-
-        .code-block::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.2) !important;
-            border-radius: 4px !important;
-        }
-
-        .code-block.response-block {
-            max-height: 180px !important;
-            background: rgba(2, 6, 23, 0.65) !important;
-            border-color: rgba(56, 189, 248, 0.18) !important;
-            outline: none !important;
-        }
-
-        .code-block.response-block:focus-visible {
-            border-color: rgba(56, 189, 248, 0.5) !important;
-            box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.3) !important;
-        }
-
-        .rust-sanitization-note {
-            display: flex !important;
-            align-items: flex-start !important;
-            gap: 5px !important;
-            font-size: 10px !important;
-            color: #64748b !important;
-            line-height: 1.35 !important;
-            margin-top: 2px !important;
-            padding-top: 4px !important;
-            border-top: 1px dashed rgba(255, 255, 255, 0.06) !important;
-        }
-
-        .rust-sanitization-note svg {
-            flex-shrink: 0 !important;
-            margin-top: 1px !important;
-            color: #38bdf8 !important;
-        }
-
-        /* Network cURL rows & badges */
-        .curl-row {
-            display: flex !important;
-            align-items: center !important;
-            gap: 6px !important;
-            font-size: 11px !important;
-            padding: 6px 8px !important;
-            border-radius: 6px !important;
-            background: rgba(255, 255, 255, 0.02) !important;
-            border: 1px solid rgba(255, 255, 255, 0.05) !important;
-            flex-shrink: 0 !important;
-        }
-
-        .method-label {
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            font-size: 10px !important;
-            font-weight: 700 !important;
-            color: #34d399 !important;
-            flex-shrink: 0 !important;
-        }
-
-        .method-label.post {
-            color: #38bdf8 !important;
-        }
-
-        .method-label.other {
-            color: #fbbf24 !important;
-        }
-
-        .status-pill {
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            font-size: 9.5px !important;
-            font-weight: 700 !important;
-            padding: 1px 5px !important;
-            border-radius: 4px !important;
-            flex-shrink: 0 !important;
-        }
-
-        .status-pill.ok {
-            color: #34d399 !important;
-            background: rgba(52, 211, 153, 0.12) !important;
-            border: 1px solid rgba(52, 211, 153, 0.25) !important;
-        }
-
-        .status-pill.err {
-            color: #f43f5e !important;
-            background: rgba(244, 63, 94, 0.15) !important;
-            border: 1px solid rgba(244, 63, 94, 0.3) !important;
-        }
-
-        .status-pill.pending {
-            color: #94a3b8 !important;
-            background: rgba(148, 163, 184, 0.12) !important;
-            border: 1px solid rgba(148, 163, 184, 0.25) !important;
-        }
-
-        .network-action-badge {
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            font-size: 9.5px !important;
-            font-weight: 600 !important;
-            color: #a78bfa !important;
-            background: rgba(167, 139, 250, 0.12) !important;
-            border: 1px solid rgba(167, 139, 250, 0.25) !important;
-            padding: 1px 5px !important;
-            border-radius: 4px !important;
-            white-space: nowrap !important;
-            flex-shrink: 0 !important;
-        }
-
-        .curl-url {
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            font-size: 10.5px !important;
-            color: #cbd5e1 !important;
-            white-space: nowrap !important;
-            overflow: hidden !important;
-            text-overflow: ellipsis !important;
-            flex: 1 !important;
-        }
-
-        .curl-actions {
-            display: flex !important;
-            gap: 4px !important;
-            flex-shrink: 0 !important;
-        }
-
-        .mini-btn {
-            all: unset !important;
-            cursor: pointer !important;
-            font-size: 10px !important;
-            font-weight: 600 !important;
-            padding: 2px 6px !important;
-            border-radius: 4px !important;
-            background: rgba(255, 255, 255, 0.06) !important;
-            color: #e2e8f0 !important;
-            transition: background 150ms ease, color 150ms ease !important;
-        }
-
-        .mini-btn:hover {
-            background: rgba(56, 189, 248, 0.2) !important;
-            color: #38bdf8 !important;
-        }
-
-        .empty-placeholder {
-            padding: 20px 14px !important;
-            text-align: center !important;
-            color: #64748b !important;
-            font-size: 11.5px !important;
-            line-height: 1.4 !important;
-            border: 1px dashed rgba(255, 255, 255, 0.08) !important;
-            border-radius: 8px !important;
-        }
-
-        /* -------------------------------------------------------------
-           Compact Floating Pill Shell (Reclaimed Negative Space)
-        ------------------------------------------------------------- */
-        .pill-shell {
-            pointer-events: auto !important;
-            position: relative !important;
-            width: 330px !important;
-            max-width: calc(100vw - 28px) !important;
-            border-radius: 12px !important;
-            padding: 1px !important;
-            background: rgba(255, 255, 255, 0.10) !important;
-            box-shadow:
-                0 12px 30px -4px rgba(0, 0, 0, 0.65),
-                0 2px 6px rgba(0, 0, 0, 0.4) !important;
-            overflow: hidden !important;
-            transition: border-radius 180ms ease, box-shadow 180ms ease !important;
-        }
-
-        .pill-shimmer {
-            position: absolute !important;
-            inset: -140% !important;
-            background: conic-gradient(
-                from 0deg,
-                transparent 0deg,
-                transparent 240deg,
-                rgba(56, 189, 248, 0.65) 290deg,
-                rgba(129, 140, 248, 0.85) 330deg,
-                transparent 360deg
-            ) !important;
-            opacity: 0 !important;
-            transition: opacity 250ms ease !important;
-            pointer-events: none !important;
-        }
-
-        .pill-shell.running .pill-shimmer {
-            opacity: 1 !important;
-            animation: hudSpin 3s linear infinite !important;
-        }
-
-        @keyframes hudSpin {
-            to { transform: rotate(360deg); }
-        }
-
-        .pill-inner {
-            position: relative !important;
-            background: rgba(11, 15, 24, 0.94) !important;
-            backdrop-filter: blur(20px) saturate(180%) !important;
-            -webkit-backdrop-filter: blur(20px) saturate(180%) !important;
-            border-radius: 11px !important;
-            padding: 6px 10px !important;
-            display: flex !important;
-            flex-direction: column !important;
-            gap: 4px !important;
-            cursor: pointer !important;
-            user-select: none !important;
-            -webkit-user-select: none !important;
-            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
-        }
-
-        /* Row 1: Header (Grip + Dot + Title + Controls) */
-        .pill-header-row {
-            display: flex !important;
-            align-items: center !important;
-            justify-content: space-between !important;
-            gap: 6px !important;
-            min-height: 20px !important;
-        }
-
-        .header-left {
-            display: flex !important;
-            align-items: center !important;
-            gap: 6px !important;
-            min-width: 0 !important;
-            flex: 1 !important;
-        }
-
-        /* Drag Grip Affordance */
-        .hud-drag-handle {
-            all: unset !important;
-            cursor: grab !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            color: #64748b !important;
-            padding: 2px !important;
-            border-radius: 3px !important;
-            touch-action: none !important;
-            user-select: none !important;
-            -webkit-user-select: none !important;
-            flex-shrink: 0 !important;
-            transition: color 150ms ease, background 150ms ease !important;
-        }
-
-        .hud-drag-handle:hover {
-            color: #f1f5f9 !important;
-            background: rgba(255, 255, 255, 0.08) !important;
-        }
-
-        .hud-drag-handle.dragging {
-            cursor: grabbing !important;
-            color: #38bdf8 !important;
-        }
-
-        /* Status Dot */
-        .status-dot-wrap {
-            position: relative !important;
-            width: 10px !important;
-            height: 10px !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            flex-shrink: 0 !important;
-        }
-
-        .status-dot {
-            width: 6px !important;
-            height: 6px !important;
-            border-radius: 999px !important;
-            background: #38bdf8 !important;
-            box-shadow: 0 0 8px rgba(56, 189, 248, 0.8) !important;
-        }
-
-        .status-ring {
-            position: absolute !important;
-            inset: -2px !important;
-            border-radius: 999px !important;
-            border: 1px solid rgba(56, 189, 248, 0.6) !important;
-            animation: pulseRing 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite !important;
-        }
-
-        @keyframes pulseRing {
-            0% { transform: scale(0.7); opacity: 0.9; }
-            100% { transform: scale(1.6); opacity: 0; }
-        }
-
-        .pill-shell.completed .status-dot {
-            background: #10b981 !important;
-            box-shadow: 0 0 8px rgba(16, 185, 129, 0.8) !important;
-        }
-
-        .pill-shell.completed .status-ring {
-            display: none !important;
-        }
-
-        .pill-shell.error .status-dot {
-            background: #f43f5e !important;
-            box-shadow: 0 0 8px rgba(244, 63, 94, 0.8) !important;
-        }
-
-        .pill-title-text {
-            font-size: 11px !important;
-            font-weight: 600 !important;
-            color: #e2e8f0 !important;
-            white-space: nowrap !important;
-            overflow: hidden !important;
-            text-overflow: ellipsis !important;
-            letter-spacing: -0.01em !important;
-        }
-
-        .pill-tab-id {
-            color: #94a3b8 !important;
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            font-weight: 500 !important;
-            font-size: 10.5px !important;
-            margin-right: 4px !important;
-        }
-
-        .header-right {
-            display: flex !important;
-            align-items: center !important;
-            gap: 3px !important;
-            flex-shrink: 0 !important;
-        }
-
-        .icon-btn {
-            all: unset !important;
-            cursor: pointer !important;
-            color: #94a3b8 !important;
-            padding: 3px !important;
-            border-radius: 4px !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            transition: color 150ms ease, background 150ms ease !important;
-        }
-
-        .icon-btn:hover {
-            color: #ffffff !important;
-            background: rgba(255, 255, 255, 0.08) !important;
-        }
-
-        .icon-btn.pinned,
-        .icon-action-btn.pinned {
-            color: #38bdf8 !important;
-            background: rgba(56, 189, 248, 0.2) !important;
-            box-shadow: 0 0 10px rgba(56, 189, 248, 0.45) !important;
-        }
-
-        .icon-btn.pinned svg path,
-        .icon-action-btn.pinned svg path {
-            fill: #38bdf8 !important;
-            fill-opacity: 0.4 !important;
-            stroke: #38bdf8 !important;
-        }
-
-        .icon-btn.pinned svg line,
-        .icon-action-btn.pinned svg line {
-            stroke: #38bdf8 !important;
-        }
-
-        .details-chevron {
-            transition: transform 200ms ease !important;
-        }
-
-        .details-chevron.open {
-            transform: rotate(180deg) !important;
-        }
-
-        /* Row 2: Streamlined Command / Intent Ticker */
-        .cmd-ticker-viewport {
-            position: relative !important;
-            height: 18px !important;
-            overflow: hidden !important;
-            background: rgba(0, 0, 0, 0.35) !important;
-            border: 1px solid rgba(255, 255, 255, 0.05) !important;
-            border-radius: 5px !important;
-            padding: 0 6px !important;
-            display: flex !important;
-            align-items: center !important;
-            gap: 5px !important;
-        }
-
-        .cmd-prompt {
-            color: #38bdf8 !important;
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            font-size: 10px !important;
-            font-weight: 700 !important;
-            flex-shrink: 0 !important;
-        }
-
-        .cmd-ticker-item {
-            width: 100% !important;
-            font-family: ui-monospace, "SF Mono", monospace !important;
-            font-size: 10px !important;
-            color: #cbd5e1 !important;
-            white-space: nowrap !important;
-            overflow: hidden !important;
-            text-overflow: ellipsis !important;
-            will-change: transform, opacity !important;
-            transition:
-                transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
-                opacity 140ms cubic-bezier(0.22, 1, 0.36, 1) !important;
-        }
-
-        .cmd-ticker-item.slide-out {
-            transform: translateY(-100%) !important;
-            opacity: 0 !important;
-        }
-
-        .cmd-ticker-item.slide-in-start {
-            transform: translateY(100%) !important;
-            opacity: 0 !important;
-            transition: none !important;
-        }
+        @layer base {
+            :host([popover]:popover-open) {
+                display: block !important;
+            }
+
+            :host(:not(:popover-open)),
+            :host([data-hidden="true"]),
+            :host([data-mcp-cloaked="true"]),
+            :host(.cloaked) {
+                display: none !important;
+                visibility: hidden !important;
+                pointer-events: none !important;
+            }
+
+            .visually-hidden {
+                position: absolute;
+                width: 1px;
+                height: 1px;
+                padding: 0;
+                margin: -1px;
+                overflow: hidden;
+                clip-path: inset(50%);
+                white-space: nowrap;
+                border: 0;
+            }
+        }
+
+        @layer components {
+            .hud-root {
+                position: fixed;
+                z-index: 2147483647;
+                pointer-events: none;
+                display: flex;
+                flex-direction: column;
+                align-items: flex-end;
+                gap: 0.5rem;
+                margin: 0;
+                padding: 0;
+                color: var(--hud-text-primary);
+                opacity: 0;
+                transition-property: opacity, transform, display, overlay;
+                transition-duration: 180ms;
+                transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+                transition-behavior: allow-discrete;
+            }
+
+            @media (prefers-reduced-motion: no-preference) {
+                .hud-root {
+                    transform: translate3d(0, 6px, 0) scale(0.985);
+                }
+            }
+
+            .hud-root.flip-down {
+                flex-direction: column-reverse;
+            }
+
+            .hud-root.mounted:not(.unmounting):not(.cloaked) {
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1);
+
+                @starting-style {
+                    opacity: 0;
+                    transform: translate3d(0, 6px, 0) scale(0.985);
+                }
+            }
+
+            .hud-root:not(.mounted),
+            .hud-root.unmounting,
+            .hud-root.cloaked {
+                opacity: 0;
+                pointer-events: none !important;
+            }
+
+            .hud-root.cloaked,
+            .hud-root.cloaked * {
+                display: none !important;
+                visibility: hidden !important;
+                pointer-events: none !important;
+            }
+
+            /* -------------------------------------------------------------
+               Hit-Test Safety: ONLY visible mounted surfaces capture events
+            ------------------------------------------------------------- */
+            .hud-root.mounted:not(.unmounting):not(.cloaked) .pill-shell {
+                pointer-events: auto;
+            }
+
+            .hud-root.mounted:not(.unmounting):not(.cloaked) .hud-drawer.open {
+                pointer-events: auto;
+            }
+
+            /* -------------------------------------------------------------
+               Expandable Telemetry & Network Drawer
+            ------------------------------------------------------------- */
+            .hud-drawer {
+                pointer-events: none;
+                width: 27.5rem;
+                max-width: calc(100vw - 1.5rem);
+                height: 24rem;
+                max-height: calc(100vh - 6rem);
+                background: var(--hud-bg-base);
+                border: 1px solid var(--hud-border);
+                border-radius: 0.75rem;
+                box-shadow: var(--hud-shadow);
+                display: none;
+                flex-direction: column;
+                overflow: hidden;
+                transform-origin: bottom right;
+                opacity: 0;
+                transition-property: display, opacity, transform;
+                transition-duration: 180ms;
+                transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+                transition-behavior: allow-discrete;
+            }
+
+            .hud-root.flip-down .hud-drawer {
+                transform-origin: top right;
+            }
+
+            .hud-drawer.open {
+                display: flex;
+                opacity: 1;
+                transform: translate3d(0, 0, 0) scale(1);
+
+                @starting-style {
+                    opacity: 0;
+                    transform: translate3d(0, 6px, 0) scale(0.985);
+                }
+            }
+
+            /* Drawer Header */
+            .drawer-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                min-block-size: 2.375rem;
+                padding: 0.25rem 0.625rem;
+                border-bottom: 1px solid var(--hud-border);
+                background: var(--hud-bg-surface);
+                gap: 0.5rem;
+                flex-shrink: 0;
+            }
+
+            .drawer-header-left {
+                display: flex;
+                align-items: center;
+                gap: 0.5rem;
+                min-width: 0;
+            }
+
+            .drawer-tabs {
+                display: flex;
+                align-items: center;
+                gap: 0.125rem;
+            }
+
+            .drawer-tab-btn {
+                appearance: none;
+                background: transparent;
+                border: 0;
+                position: relative;
+                cursor: pointer;
+                font-family: inherit;
+                font-size: 0.75rem;
+                font-weight: 500;
+                padding: 0.375rem 0.625rem;
+                border-radius: 0.375rem;
+                color: var(--hud-text-muted);
+                display: inline-flex;
+                align-items: center;
+                gap: 0.375rem;
+                transition: color 140ms ease-out, background-color 140ms ease-out, scale 120ms ease-out;
+            }
+
+            .drawer-tab-btn:hover {
+                color: var(--hud-text-primary);
+                background: rgba(255, 255, 255, 0.05);
+            }
+
+            .drawer-tab-btn:active {
+                scale: 0.97;
+            }
+
+            .drawer-tab-btn:focus-visible {
+                outline: 2px solid var(--hud-accent);
+                outline-offset: -2px;
+            }
+
+            .drawer-tab-btn[aria-selected="true"] {
+                color: var(--hud-text-primary);
+                font-weight: 600;
+            }
+
+            /* WCAG 1.4.1 & Forced Colors: underline via border-block-end, not color alone */
+            .drawer-tab-btn[aria-selected="true"]::after {
+                content: "";
+                position: absolute;
+                inset-inline: 0.5rem;
+                inset-block-end: -0.25rem;
+                border-block-end: 2px solid var(--hud-accent);
+            }
+
+            .tab-count-badge {
+                font-family: var(--hud-font-mono);
+                font-variant-numeric: tabular-nums;
+                font-size: 0.6875rem;
+                color: var(--hud-text-muted);
+                background: rgba(255, 255, 255, 0.06);
+                padding: 0.0625rem 0.375rem;
+                border-radius: 999px;
+            }
+
+            .drawer-tab-btn[aria-selected="true"] .tab-count-badge {
+                color: var(--hud-text-secondary);
+                background: rgba(255, 255, 255, 0.10);
+            }
+
+            .drawer-header-right {
+                display: flex;
+                align-items: center;
+                gap: 0.25rem;
+                flex-shrink: 0;
+            }
+
+            .icon-action-btn,
+            .icon-btn {
+                appearance: none;
+                background: transparent;
+                border: 1px solid transparent;
+                cursor: pointer;
+                min-inline-size: 1.625rem;
+                min-block-size: 1.625rem;
+                padding: 0.25rem;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                border-radius: 0.375rem;
+                color: var(--hud-text-muted);
+                transition: color 140ms ease-out, background-color 140ms ease-out, border-color 140ms ease-out, scale 120ms ease-out;
+            }
+
+            .icon-action-btn:hover,
+            .icon-btn:hover {
+                color: var(--hud-text-primary);
+                background: rgba(255, 255, 255, 0.07);
+            }
+
+            .icon-action-btn:active,
+            .icon-btn:active {
+                scale: 0.96;
+            }
+
+            .icon-action-btn:focus-visible,
+            .icon-btn:focus-visible {
+                outline: 2px solid var(--hud-accent);
+                outline-offset: 1px;
+            }
+
+            .icon-action-btn.danger:hover {
+                color: var(--hud-danger);
+                background: var(--hud-danger-bg);
+            }
+
+            .icon-btn.pinned,
+            .icon-action-btn.pinned {
+                color: var(--hud-accent);
+                background: var(--hud-accent-bg);
+                border-color: rgba(96, 165, 250, 0.35);
+            }
+
+            .icon-btn.pinned svg path,
+            .icon-action-btn.pinned svg path {
+                fill: currentColor;
+                fill-opacity: 0.28;
+            }
+
+            /* Sub-bar: Tab Context + Explicit Icon+Text Status */
+            .drawer-sub-bar {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 0.5rem;
+                padding: 0.375rem 0.75rem;
+                border-bottom: 1px solid var(--hud-border);
+                background: var(--hud-bg-inset);
+                font-size: 0.75rem;
+                color: var(--hud-text-secondary);
+                flex-shrink: 0;
+            }
+
+            .sub-bar-tab-title {
+                color: var(--hud-text-secondary);
+                font-weight: 500;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                min-width: 0;
+                font-variant-numeric: tabular-nums;
+            }
+
+            .sub-bar-status {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.3125rem;
+                font-size: 0.6875rem;
+                font-weight: 600;
+                letter-spacing: 0.02em;
+                color: var(--hud-accent);
+                flex-shrink: 0;
+            }
+
+            .sub-bar-status.completed {
+                color: var(--hud-success);
+            }
+
+            .sub-bar-status.error {
+                color: var(--hud-danger);
+            }
+
+            /* Scrollable Telemetry Body */
+            .drawer-body {
+                flex: 1 1 auto;
+                min-height: 0;
+                overflow-y: auto;
+                overscroll-behavior: contain;
+                padding: 0.5rem 0.625rem;
+                display: flex;
+                flex-direction: column;
+                gap: 0.375rem;
+                font-size: 0.75rem;
+                scrollbar-width: thin;
+                scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+            }
+
+            @supports not (scrollbar-color: auto) {
+                .drawer-body {
+                    scrollbar-width: auto;
+                }
+                .drawer-body::-webkit-scrollbar {
+                    width: 6px;
+                }
+                .drawer-body::-webkit-scrollbar-thumb {
+                    background: rgba(255, 255, 255, 0.18);
+                    border-radius: 999px;
+                }
+            }
+
+            /* -------------------------------------------------------------
+               Native <details>/<summary> Exclusive Accordion Items
+            ------------------------------------------------------------- */
+            .accordion-item {
+                flex-shrink: 0;
+                border-radius: 0.5rem;
+                background: var(--hud-bg-surface);
+                border: 1px solid var(--hud-border);
+                overflow: hidden;
+                transition: border-color 140ms ease-out, background-color 140ms ease-out;
+            }
+
+            .accordion-item:hover {
+                border-color: var(--hud-border-strong);
+            }
+
+            .accordion-item[open] {
+                border-color: rgba(96, 165, 250, 0.38);
+                background: var(--hud-bg-elevated);
+            }
+
+            .accordion-header {
+                list-style: none;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                padding: 0.4375rem 0.5625rem;
+                cursor: pointer;
+                user-select: none;
+                gap: 0.5rem;
+                min-block-size: 2rem;
+            }
+
+            .accordion-header::-webkit-details-marker {
+                display: none;
+            }
+
+            .accordion-header:focus-visible {
+                outline: 2px solid var(--hud-accent);
+                outline-offset: -2px;
+                border-radius: 0.375rem;
+            }
+
+            .accordion-title-group {
+                display: flex;
+                align-items: center;
+                gap: 0.4375rem;
+                overflow: hidden;
+                min-width: 0;
+                flex: 1;
+            }
 
-        @media (prefers-reduced-motion: reduce) {
-            .hud-root,
-            .hud-drawer,
-            .pill-shell,
-            .cmd-ticker-item,
-            .pill-shimmer,
-            .status-ring,
-            .details-chevron,
             .accordion-chevron {
-                animation: none !important;
-                transition: none !important;
+                color: var(--hud-text-muted);
+                transition: transform 180ms ease-out, color 140ms ease-out;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                flex-shrink: 0;
+            }
+
+            .accordion-item[open] .accordion-chevron {
+                transform: rotate(90deg);
+                color: var(--hud-accent);
+            }
+
+            .step-index-label {
+                font-size: 0.6875rem;
+                font-family: var(--hud-font-mono);
+                font-variant-numeric: tabular-nums;
+                color: var(--hud-text-muted);
+                flex-shrink: 0;
+            }
+
+            .tool-name-label {
+                font-family: var(--hud-font-mono);
+                font-size: 0.75rem;
+                font-weight: 600;
+                color: var(--hud-text-primary);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                flex-shrink: 0;
+                max-width: 10rem;
+            }
+
+            .cmd-preview-label {
+                font-size: 0.75rem;
+                color: var(--hud-text-muted);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                flex: 1;
+                min-width: 0;
+            }
+
+            .accordion-meta {
+                display: flex;
+                align-items: center;
+                gap: 0.375rem;
+                font-size: 0.6875rem;
+                color: var(--hud-text-muted);
+                flex-shrink: 0;
+            }
+
+            .latency-tag {
+                font-family: var(--hud-font-mono);
+                font-variant-numeric: tabular-nums;
+                font-size: 0.6875rem;
+                color: var(--hud-text-muted);
+            }
+
+            .accordion-item::details-content {
+                interpolate-size: allow-keywords;
+                overflow: clip;
+                contain: layout;
+            }
+
+            .accordion-item:not([open])::details-content {
+                block-size: 0;
+            }
+
+            @media (prefers-reduced-motion: no-preference) {
+                .accordion-item::details-content {
+                    transition: block-size 200ms ease-out, content-visibility 200ms allow-discrete;
+                }
+            }
+
+            .accordion-content {
+                padding: 0.5rem 0.625rem 0.625rem;
+                border-top: 1px solid var(--hud-border);
+                background: var(--hud-bg-inset);
+                display: flex;
+                flex-direction: column;
+                gap: 0.5rem;
+                font-size: 0.75rem;
+                max-height: 17rem;
+                overflow-y: auto;
+                overscroll-behavior: contain;
+                scrollbar-width: thin;
+                scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+            }
+
+            .detail-section {
+                display: flex;
+                flex-direction: column;
+                gap: 0.25rem;
+            }
+
+            .detail-heading {
+                font-size: 0.6875rem;
+                font-weight: 600;
+                letter-spacing: 0.02em;
+                color: var(--hud-text-secondary);
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 0.5rem;
+            }
+
+            .detail-copy-wrap {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.375rem;
+            }
+
+            .detail-copy-btn {
+                appearance: none;
+                background: transparent;
+                border: 1px solid var(--hud-border);
+                cursor: pointer;
+                font-family: inherit;
+                font-size: 0.6875rem;
+                font-weight: 500;
+                color: var(--hud-text-secondary);
+                min-inline-size: 1.5rem;
+                min-block-size: 1.5rem;
+                padding: 0.125rem 0.4375rem;
+                border-radius: 0.25rem;
+                display: inline-flex;
+                align-items: center;
+                gap: 0.25rem;
+                transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out;
+            }
+
+            .detail-copy-btn:hover {
+                background: rgba(255, 255, 255, 0.08);
+                color: var(--hud-text-primary);
+                border-color: var(--hud-border-strong);
+            }
+
+            .detail-copy-btn:focus-visible {
+                outline: 2px solid var(--hud-accent);
+                outline-offset: 1px;
+            }
+
+            .detail-copy-btn[data-copied] {
+                color: var(--hud-success);
+                border-color: rgba(52, 211, 153, 0.4);
+            }
+
+            .copy-live-status {
+                font-size: 0.6875rem;
+                color: var(--hud-success);
+            }
+
+            .code-block {
+                font-family: var(--hud-font-mono);
+                font-size: 0.6875rem;
+                line-height: 1.45;
+                color: var(--hud-text-secondary);
+                background: var(--hud-bg-base);
+                border: 1px solid var(--hud-border);
+                padding: 0.4375rem 0.5625rem;
+                border-radius: 0.375rem;
+                white-space: pre-wrap;
+                word-break: break-word;
+                overflow-wrap: anywhere;
+                max-height: 9rem;
+                overflow: auto;
+                overscroll-behavior: contain;
+                margin: 0;
+                scrollbar-width: thin;
+                scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+            }
+
+            .code-block.response-block {
+                max-height: 11rem;
+                border-color: rgba(96, 165, 250, 0.22);
+            }
+
+            .code-block:focus-visible {
+                outline: 2px solid var(--hud-accent);
+                outline-offset: 1px;
+            }
+
+            .rust-sanitization-note {
+                display: flex;
+                align-items: flex-start;
+                gap: 0.375rem;
+                font-size: 0.6875rem;
+                color: var(--hud-text-muted);
+                line-height: 1.35;
+                margin-top: 0.125rem;
+                padding-top: 0.375rem;
+                border-top: 1px solid var(--hud-border);
+            }
+
+            .rust-sanitization-note svg {
+                flex-shrink: 0;
+                margin-top: 0.125rem;
+                color: var(--hud-text-muted);
+            }
+
+            /* Network Rows */
+            .method-label {
+                font-family: var(--hud-font-mono);
+                font-size: 0.6875rem;
+                font-weight: 700;
+                color: var(--hud-success);
+                flex-shrink: 0;
+            }
+
+            .method-label.post {
+                color: var(--hud-accent);
+            }
+
+            .method-label.other {
+                color: var(--hud-warn);
+            }
+
+            .status-pill {
+                font-family: var(--hud-font-mono);
+                font-variant-numeric: tabular-nums;
+                font-size: 0.6875rem;
+                font-weight: 600;
+                padding: 0.0625rem 0.375rem;
+                border-radius: 0.25rem;
+                flex-shrink: 0;
+                border: 1px solid var(--hud-border);
+                color: var(--hud-text-secondary);
+            }
+
+            .status-pill.ok {
+                color: var(--hud-success);
+                background: var(--hud-success-bg);
+                border-color: rgba(52, 211, 153, 0.3);
+            }
+
+            .status-pill.err {
+                color: var(--hud-danger);
+                background: var(--hud-danger-bg);
+                border-color: rgba(248, 113, 113, 0.3);
+            }
+
+            .network-action-badge {
+                font-family: var(--hud-font-mono);
+                font-size: 0.6875rem;
+                color: var(--hud-text-secondary);
+                background: rgba(255, 255, 255, 0.06);
+                border: 1px solid var(--hud-border);
+                padding: 0.0625rem 0.375rem;
+                border-radius: 0.25rem;
+                white-space: nowrap;
+                flex-shrink: 0;
+            }
+
+            .curl-url {
+                font-family: var(--hud-font-mono);
+                font-size: 0.6875rem;
+                color: var(--hud-text-secondary);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                flex: 1;
+                min-width: 0;
+            }
+
+            .curl-actions {
+                display: flex;
+                gap: 0.25rem;
+                flex-shrink: 0;
+            }
+
+            .mini-btn {
+                appearance: none;
+                border: 1px solid var(--hud-border);
+                cursor: pointer;
+                font-family: inherit;
+                font-size: 0.6875rem;
+                font-weight: 500;
+                min-block-size: 1.5rem;
+                padding: 0.125rem 0.4375rem;
+                border-radius: 0.25rem;
+                background: rgba(255, 255, 255, 0.05);
+                color: var(--hud-text-secondary);
+                transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out;
+            }
+
+            .mini-btn:hover {
+                background: rgba(255, 255, 255, 0.11);
+                color: var(--hud-text-primary);
+                border-color: var(--hud-border-strong);
+            }
+
+            .mini-btn:focus-visible {
+                outline: 2px solid var(--hud-accent);
+                outline-offset: 1px;
+            }
+
+            .empty-placeholder {
+                padding: 1.25rem 0.875rem;
+                text-align: center;
+                color: var(--hud-text-muted);
+                font-size: 0.75rem;
+                line-height: 1.45;
+                border: 1px dashed var(--hud-border);
+                border-radius: 0.5rem;
+            }
+
+            /* -------------------------------------------------------------
+               Compact Floating Pill Shell (Restrained Graphite Surface)
+            ------------------------------------------------------------- */
+            .pill-shell {
+                pointer-events: none;
+                position: relative;
+                width: 21.5rem;
+                max-width: calc(100vw - 1.5rem);
+                border-radius: 0.6875rem;
+                background: var(--hud-bg-base);
+                border: 1px solid var(--hud-border);
+                box-shadow: var(--hud-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+                overflow: hidden;
+                transition: border-color 160ms ease-out, box-shadow 160ms ease-out;
+            }
+
+            .pill-shell.running {
+                border-color: rgba(96, 165, 250, 0.35);
+            }
+
+            .pill-shell.error {
+                border-color: rgba(248, 113, 113, 0.4);
+            }
+
+            .pill-inner {
+                position: relative;
+                padding: 0.4375rem 0.625rem;
+                display: flex;
+                flex-direction: column;
+                gap: 0.3125rem;
+            }
+
+            .pill-header-row {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 0.375rem;
+                min-block-size: 1.375rem;
+            }
+
+            .header-left {
+                display: flex;
+                align-items: center;
+                gap: 0.375rem;
+                min-width: 0;
+                flex: 1;
+            }
+
+            .hud-drag-handle {
+                appearance: none;
+                background: transparent;
+                border: 0;
+                cursor: grab;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                color: var(--hud-text-muted);
+                min-inline-size: 1.375rem;
+                min-block-size: 1.375rem;
+                padding: 0.125rem;
+                border-radius: 0.25rem;
+                touch-action: none;
+                -webkit-user-select: none;
+                user-select: none;
+                flex-shrink: 0;
+                transition: color 140ms ease-out, background-color 140ms ease-out;
+            }
+
+            .hud-drag-handle:hover {
+                color: var(--hud-text-primary);
+                background: rgba(255, 255, 255, 0.08);
+            }
+
+            .hud-drag-handle:focus-visible {
+                outline: 2px solid var(--hud-accent);
+                outline-offset: 1px;
+            }
+
+            .hud-drag-handle.dragging {
+                cursor: grabbing;
+                color: var(--hud-accent);
+            }
+
+            .status-indicator {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                width: 0.625rem;
+                height: 0.625rem;
+                flex-shrink: 0;
+            }
+
+            .status-dot {
+                width: 0.4375rem;
+                height: 0.4375rem;
+                border-radius: 999px;
+                background: var(--hud-accent);
+            }
+
+            .pill-shell.running .status-dot {
+                animation: statusPulse 1.6s ease-in-out infinite;
+            }
+
+            @keyframes statusPulse {
+                0%, 100% { opacity: 1; }
+                50% { opacity: 0.4; }
+            }
+
+            .pill-shell.completed .status-dot {
+                background: var(--hud-success);
+                animation: none;
+            }
+
+            .pill-shell.error .status-dot {
+                background: var(--hud-danger);
+                animation: none;
+            }
+
+            .pill-title-trigger {
+                appearance: none;
+                background: transparent;
+                border: 0;
+                padding: 0.125rem 0.25rem;
+                margin: -0.125rem 0;
+                border-radius: 0.25rem;
+                cursor: pointer;
+                text-align: start;
+                font-family: inherit;
+                font-size: 0.75rem;
+                font-weight: 600;
+                color: var(--hud-text-primary);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                min-width: 0;
+                flex: 1;
+            }
+
+            .pill-title-trigger:hover {
+                background: rgba(255, 255, 255, 0.05);
+            }
+
+            .pill-title-trigger:focus-visible {
+                outline: 2px solid var(--hud-accent);
+                outline-offset: 1px;
+            }
+
+            .pill-tab-id {
+                color: var(--hud-text-muted);
+                font-family: var(--hud-font-mono);
+                font-variant-numeric: tabular-nums;
+                font-weight: 500;
+                font-size: 0.6875rem;
+                margin-inline-end: 0.3125rem;
+            }
+
+            .header-right {
+                display: flex;
+                align-items: center;
+                gap: 0.125rem;
+                flex-shrink: 0;
+            }
+
+            .details-chevron {
+                display: inline-flex;
+                transition: transform 180ms ease-out;
+            }
+
+            .details-chevron.open {
+                transform: rotate(180deg);
+            }
+
+            /* Command / Intent Ticker */
+            .cmd-ticker-viewport {
+                position: relative;
+                min-block-size: 1.5rem;
+                overflow: hidden;
+                background: var(--hud-bg-inset);
+                border: 1px solid var(--hud-border);
+                border-radius: 0.375rem;
+                padding: 0.1875rem 0.4375rem;
+                display: flex;
+                align-items: center;
+                gap: 0.375rem;
+                cursor: pointer;
+            }
+
+            .cmd-prompt {
+                color: var(--hud-text-muted);
+                font-family: var(--hud-font-mono);
+                font-size: 0.6875rem;
+                font-weight: 700;
+                flex-shrink: 0;
+            }
+
+            .cmd-ticker-item {
+                width: 100%;
+                font-family: var(--hud-font-mono);
+                font-size: 0.6875rem;
+                color: var(--hud-text-secondary);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                transition: transform 130ms ease-out, opacity 130ms ease-out;
+            }
+
+            .cmd-ticker-item.slide-out {
+                transform: translateY(-60%);
+                opacity: 0;
+            }
+
+            .cmd-ticker-item.slide-in-start {
+                transform: translateY(60%);
+                opacity: 0;
+                transition: none;
+            }
+
+            @media (prefers-reduced-motion: reduce) {
+                .hud-root,
+                .hud-drawer,
+                .pill-shell,
+                .cmd-ticker-item,
+                .status-dot,
+                .details-chevron,
+                .accordion-chevron {
+                    animation: none !important;
+                    transition-duration: 0.01ms !important;
+                }
+            }
+
+            @media (forced-colors: active) {
+                .pill-shell,
+                .hud-drawer,
+                .accordion-item,
+                .code-block,
+                .cmd-ticker-viewport {
+                    background: Canvas;
+                    color: CanvasText;
+                    border: 1px solid CanvasText;
+                    box-shadow: none;
+                }
+                .icon-btn,
+                .icon-action-btn,
+                .mini-btn,
+                .detail-copy-btn {
+                    border: 1px solid ButtonText;
+                    color: ButtonText;
+                }
+                .drawer-tab-btn[aria-selected="true"]::after {
+                    border-block-end-color: Highlight;
+                }
             }
         }
     `;
@@ -978,9 +1100,16 @@
     const root = document.createElement("div");
     root.className = "hud-root";
 
+    const dragLiveRegion = document.createElement("div");
+    dragLiveRegion.className = "visually-hidden";
+    dragLiveRegion.setAttribute("aria-live", "polite");
+    root.appendChild(dragLiveRegion);
+
     // 1. Expandable Telemetry Drawer
     const drawer = document.createElement("div");
     drawer.className = "hud-drawer";
+    drawer.setAttribute("role", "region");
+    drawer.setAttribute("aria-label", "OnlyDOMs Agent Telemetry");
 
     const drawerHeader = document.createElement("div");
     drawerHeader.className = "drawer-header";
@@ -989,20 +1118,31 @@
     drawerHeaderLeft.className = "drawer-header-left";
 
     const drawerDragHandle = document.createElement("button");
+    drawerDragHandle.type = "button";
     drawerDragHandle.className = "hud-drag-handle";
     drawerDragHandle.innerHTML = ICONS.grip;
-    drawerDragHandle.title = "Drag to move HUD anywhere";
-    drawerDragHandle.setAttribute("aria-label", "Drag to move HUD anywhere");
+    drawerDragHandle.setAttribute("aria-label", "Move HUD panel. Use arrow keys to reposition.");
+    drawerDragHandle.title = "Drag or use arrow keys to move HUD";
 
     const drawerTabs = document.createElement("div");
     drawerTabs.className = "drawer-tabs";
+    drawerTabs.setAttribute("role", "tablist");
+    drawerTabs.setAttribute("aria-label", "Agent Telemetry Views");
 
     const rpcTabBtn = document.createElement("button");
-    rpcTabBtn.className = "drawer-tab-btn active";
+    rpcTabBtn.type = "button";
+    rpcTabBtn.id = "__hud_tab_rpc";
+    rpcTabBtn.className = "drawer-tab-btn";
+    rpcTabBtn.setAttribute("role", "tab");
+    rpcTabBtn.setAttribute("aria-selected", "true");
     rpcTabBtn.innerHTML = `${ICONS.telemetry}<span>Telemetry</span><span id="__hud_rpc_count" class="tab-count-badge">0</span>`;
 
     const curlTabBtn = document.createElement("button");
+    curlTabBtn.type = "button";
+    curlTabBtn.id = "__hud_tab_curl";
     curlTabBtn.className = "drawer-tab-btn";
+    curlTabBtn.setAttribute("role", "tab");
+    curlTabBtn.setAttribute("aria-selected", "false");
     curlTabBtn.innerHTML = `${ICONS.network}<span>Network</span><span id="__hud_curl_count" class="tab-count-badge">0</span>`;
 
     drawerTabs.appendChild(rpcTabBtn);
@@ -1015,24 +1155,33 @@
     drawerHeaderRight.className = "drawer-header-right";
 
     const drawerPinBtn = document.createElement("button");
+    drawerPinBtn.type = "button";
     drawerPinBtn.className = "icon-action-btn";
     drawerPinBtn.innerHTML = ICONS.pin;
+    drawerPinBtn.setAttribute("aria-label", "Pin HUD to screen");
+    drawerPinBtn.setAttribute("aria-pressed", "false");
     drawerPinBtn.title = "Pin HUD to stay on screen";
 
     const copySummaryBtn = document.createElement("button");
+    copySummaryBtn.type = "button";
     copySummaryBtn.className = "icon-action-btn";
     copySummaryBtn.innerHTML = ICONS.copy;
+    copySummaryBtn.setAttribute("aria-label", "Copy task summary");
     copySummaryBtn.title = "Copy task summary to clipboard";
 
     const killBtn = document.createElement("button");
+    killBtn.type = "button";
     killBtn.className = "icon-action-btn danger";
     killBtn.innerHTML = ICONS.detach;
+    killBtn.setAttribute("aria-label", "Detach agent debugger from this tab");
     killBtn.title = "Detach agent debugger from this tab";
 
     const drawerCloseBtn = document.createElement("button");
+    drawerCloseBtn.type = "button";
     drawerCloseBtn.className = "icon-action-btn";
     drawerCloseBtn.innerHTML = ICONS.close;
-    drawerCloseBtn.title = "Close drawer";
+    drawerCloseBtn.setAttribute("aria-label", "Collapse telemetry drawer");
+    drawerCloseBtn.title = "Collapse drawer";
 
     drawerHeaderRight.appendChild(drawerPinBtn);
     drawerHeaderRight.appendChild(copySummaryBtn);
@@ -1042,7 +1191,6 @@
     drawerHeader.appendChild(drawerHeaderLeft);
     drawerHeader.appendChild(drawerHeaderRight);
 
-    // Slim Single-Line Status Sub-Bar (replaces the bloated 120px hero card)
     const drawerSubBar = document.createElement("div");
     drawerSubBar.className = "drawer-sub-bar";
 
@@ -1052,13 +1200,16 @@
 
     const subBarStatus = document.createElement("span");
     subBarStatus.className = "sub-bar-status";
-    subBarStatus.textContent = "RUNNING";
+    subBarStatus.innerHTML = `${ICONS.pulse}<span>Running</span>`;
 
     drawerSubBar.appendChild(subBarTitle);
     drawerSubBar.appendChild(subBarStatus);
 
     const drawerBody = document.createElement("div");
     drawerBody.className = "drawer-body";
+    drawerBody.setAttribute("role", "tabpanel");
+    drawerBody.setAttribute("aria-labelledby", "__hud_tab_rpc");
+    drawerBody.tabIndex = 0;
 
     drawer.appendChild(drawerHeader);
     drawer.appendChild(drawerSubBar);
@@ -1068,13 +1219,9 @@
     const pillShell = document.createElement("div");
     pillShell.className = "pill-shell running";
 
-    const shimmer = document.createElement("div");
-    shimmer.className = "pill-shimmer";
-
     const pillInner = document.createElement("div");
     pillInner.className = "pill-inner";
 
-    // Row 1: Header (Drag Handle + Status + Title + Actions)
     const headerRow = document.createElement("div");
     headerRow.className = "pill-header-row";
 
@@ -1082,44 +1229,53 @@
     headerLeft.className = "header-left";
 
     const pillDragHandle = document.createElement("button");
+    pillDragHandle.type = "button";
     pillDragHandle.className = "hud-drag-handle";
     pillDragHandle.innerHTML = ICONS.grip;
-    pillDragHandle.title = "Drag to move HUD anywhere";
-    pillDragHandle.setAttribute("aria-label", "Drag to move HUD anywhere");
+    pillDragHandle.setAttribute("aria-label", "Move HUD pill. Use arrow keys to reposition.");
+    pillDragHandle.title = "Drag or use arrow keys to move HUD";
 
-    const statusWrap = document.createElement("span");
-    statusWrap.className = "status-dot-wrap";
-    const statusRing = document.createElement("span");
-    statusRing.className = "status-ring";
+    const statusIndicator = document.createElement("span");
+    statusIndicator.className = "status-indicator";
+    statusIndicator.setAttribute("aria-hidden", "true");
     const statusDot = document.createElement("span");
     statusDot.className = "status-dot";
-    statusWrap.appendChild(statusRing);
-    statusWrap.appendChild(statusDot);
+    statusIndicator.appendChild(statusDot);
 
-    const pillTitle = document.createElement("span");
-    pillTitle.className = "pill-title-text";
+    const pillTitle = document.createElement("button");
+    pillTitle.type = "button";
+    pillTitle.className = "pill-title-trigger";
+    pillTitle.setAttribute("aria-expanded", "false");
     pillTitle.innerHTML = `<span class="pill-tab-id">#1</span>Active Tab`;
 
     headerLeft.appendChild(pillDragHandle);
-    headerLeft.appendChild(statusWrap);
+    headerLeft.appendChild(statusIndicator);
     headerLeft.appendChild(pillTitle);
 
     const headerRight = document.createElement("div");
     headerRight.className = "header-right";
 
     const detailsBtn = document.createElement("button");
+    detailsBtn.type = "button";
     detailsBtn.className = "icon-btn";
+    detailsBtn.setAttribute("aria-label", "Toggle telemetry drawer");
+    detailsBtn.setAttribute("aria-expanded", "false");
     detailsBtn.innerHTML = `<span class="details-chevron">${ICONS.chevron}</span>`;
-    detailsBtn.title = "Toggle detailed telemetry drawer";
+    detailsBtn.title = "Toggle telemetry drawer";
 
     const pinBtn = document.createElement("button");
+    pinBtn.type = "button";
     pinBtn.className = "icon-btn";
     pinBtn.innerHTML = ICONS.pin;
+    pinBtn.setAttribute("aria-label", "Pin HUD to screen");
+    pinBtn.setAttribute("aria-pressed", "false");
     pinBtn.title = "Pin HUD to stay on screen";
 
     const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
     closeBtn.className = "icon-btn";
     closeBtn.innerHTML = ICONS.close;
+    closeBtn.setAttribute("aria-label", "Dismiss HUD");
     closeBtn.title = "Dismiss HUD";
 
     headerRight.appendChild(detailsBtn);
@@ -1129,12 +1285,12 @@
     headerRow.appendChild(headerLeft);
     headerRow.appendChild(headerRight);
 
-    // Row 2: Streamlined Command Ticker
     const cmdViewport = document.createElement("div");
     cmdViewport.className = "cmd-ticker-viewport";
     const cmdPrompt = document.createElement("span");
     cmdPrompt.className = "cmd-prompt";
-    cmdPrompt.textContent = "›";
+    cmdPrompt.setAttribute("aria-hidden", "true");
+    cmdPrompt.textContent = ">";
     const cmdItem = document.createElement("div");
     cmdItem.className = "cmd-ticker-item";
     cmdViewport.appendChild(cmdPrompt);
@@ -1142,8 +1298,6 @@
 
     pillInner.appendChild(headerRow);
     pillInner.appendChild(cmdViewport);
-
-    pillShell.appendChild(shimmer);
     pillShell.appendChild(pillInner);
 
     root.appendChild(drawer);
@@ -1152,7 +1306,6 @@
     shadow.appendChild(styleEl);
     shadow.appendChild(root);
 
-    // Mount host to DOM
     const mountHostToDom = () => {
         removeLegacyBanners();
         const targetParent = document.documentElement || document.body;
@@ -1168,17 +1321,29 @@
     }
 
     // -------------------------------------------------------------
-    // Draggable Repositioning Engine with Viewport Clamping
+    // Event Isolation: prevent clicks/scrolls inside HUD from leaking to page
+    // -------------------------------------------------------------
+    const stopPageLeak = (e) => {
+        const path = e.composedPath ? e.composedPath() : [];
+        if (path.includes(pillShell) || (isDrawerOpen && path.includes(drawer))) {
+            e.stopPropagation();
+        }
+    };
+    ["pointerdown", "mousedown", "mouseup", "click", "dblclick", "contextmenu", "wheel"].forEach((evt) => {
+        root.addEventListener(evt, stopPageLeak);
+    });
+
+    // -------------------------------------------------------------
+    // Draggable Repositioning (Pointer Capture + Keyboard Arrow Keys)
     // -------------------------------------------------------------
     let posX = null;
     let posY = null;
     let isDragging = false;
-    let dragStartX = 0;
-    let dragStartY = 0;
-    let initialLeft = 0;
-    let initialTop = 0;
+    let justDragged = false;
+    let offsetX = 0;
+    let offsetY = 0;
+    let announceTimer = null;
 
-    // Load saved coordinates from sessionStorage
     try {
         const rawPos = sessionStorage.getItem(STORAGE_KEY_POS);
         if (rawPos) {
@@ -1193,18 +1358,17 @@
     function applyPosition(x, y) {
         const winW = window.innerWidth;
         const winH = window.innerHeight;
-        const rootW = root.offsetWidth || 340;
-        const rootH = root.offsetHeight || 60;
+        const rootW = root.offsetWidth || 344;
+        const rootH = root.offsetHeight || 64;
 
-        let clampX = Math.max(10, Math.min(x, winW - rootW - 10));
-        let clampY = Math.max(10, Math.min(y, winH - rootH - 10));
+        const clampX = Math.max(10, Math.min(x, Math.max(10, winW - rootW - 10)));
+        const clampY = Math.max(10, Math.min(y, Math.max(10, winH - rootH - 10)));
 
         root.style.setProperty("left", `${clampX}px`, "important");
         root.style.setProperty("top", `${clampY}px`, "important");
         root.style.setProperty("right", "auto", "important");
         root.style.setProperty("bottom", "auto", "important");
 
-        // Flip drawer downward if dragged in the upper 45% of screen
         if (clampY < winH * 0.45) {
             root.classList.add("flip-down");
         } else {
@@ -1219,58 +1383,89 @@
         } catch (_) {}
     }
 
+    function announceMove(directionText) {
+        dragLiveRegion.textContent = directionText;
+        if (announceTimer) clearTimeout(announceTimer);
+        announceTimer = setTimeout(() => {
+            dragLiveRegion.textContent = "";
+        }, 1000);
+    }
+
     function initDrag(handleEl) {
         handleEl.addEventListener("pointerdown", (e) => {
             if (e.button !== 0) return;
             e.stopPropagation();
             e.preventDefault();
 
-            isDragging = true;
-            dragStartX = e.clientX;
-            dragStartY = e.clientY;
-
             const rect = root.getBoundingClientRect();
-            initialLeft = rect.left;
-            initialTop = rect.top;
+            offsetX = e.clientX - rect.left;
+            offsetY = e.clientY - rect.top;
+            isDragging = true;
+            justDragged = false;
 
             handleEl.classList.add("dragging");
             try {
                 handleEl.setPointerCapture(e.pointerId);
             } catch (_) {}
+        });
 
-            const onPointerMove = (moveEvt) => {
-                if (!isDragging) return;
-                const deltaX = moveEvt.clientX - dragStartX;
-                const deltaY = moveEvt.clientY - dragStartY;
-                applyPosition(initialLeft + deltaX, initialTop + deltaY);
-            };
+        handleEl.addEventListener("pointermove", (e) => {
+            if (!isDragging) return;
+            if (typeof handleEl.hasPointerCapture === "function" && !handleEl.hasPointerCapture(e.pointerId)) {
+                return;
+            }
+            justDragged = true;
+            applyPosition(e.clientX - offsetX, e.clientY - offsetY);
+        });
 
-            const onPointerUp = (upEvt) => {
-                isDragging = false;
-                handleEl.classList.remove("dragging");
-                try {
-                    handleEl.releasePointerCapture(upEvt.pointerId);
-                } catch (_) {}
-                window.removeEventListener("pointermove", onPointerMove);
-                window.removeEventListener("pointerup", onPointerUp);
-                window.removeEventListener("pointercancel", onPointerUp);
-            };
+        const endDrag = () => {
+            if (!isDragging) return;
+            isDragging = false;
+            handleEl.classList.remove("dragging");
+            if (justDragged) {
+                setTimeout(() => { justDragged = false; }, 80);
+            }
+        };
 
-            window.addEventListener("pointermove", onPointerMove, { passive: true });
-            window.addEventListener("pointerup", onPointerUp, { once: true });
-            window.addEventListener("pointercancel", onPointerUp, { once: true });
+        handleEl.addEventListener("lostpointercapture", endDrag);
+        handleEl.addEventListener("pointercancel", endDrag);
+
+        // Keyboard positioning (Modern Web Guidance: Drag guide)
+        handleEl.addEventListener("keydown", (e) => {
+            const step = e.shiftKey ? 48 : 16;
+            const rect = root.getBoundingClientRect();
+            const curX = posX != null ? posX : rect.left;
+            const curY = posY != null ? posY : rect.top;
+
+            if (e.key === "ArrowLeft") {
+                e.preventDefault();
+                applyPosition(curX - step, curY);
+                announceMove("HUD moved left");
+            } else if (e.key === "ArrowRight") {
+                e.preventDefault();
+                applyPosition(curX + step, curY);
+                announceMove("HUD moved right");
+            } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                applyPosition(curX, curY - step);
+                announceMove("HUD moved up");
+            } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                applyPosition(curX, curY + step);
+                announceMove("HUD moved down");
+            }
         });
     }
 
     initDrag(pillDragHandle);
     initDrag(drawerDragHandle);
 
-    // Keep clamped on resize
-    window.addEventListener("resize", () => {
+    const onWindowResize = () => {
         if (posX != null && posY != null) {
             applyPosition(posX, posY);
         }
-    }, { passive: true });
+    };
+    window.addEventListener("resize", onWindowResize, { passive: true });
 
     // -------------------------------------------------------------
     // Internal State & Lifecycle Management
@@ -1282,6 +1477,8 @@
     let isDrawerOpen = false;
     let isHovered = false;
     let isPinned = false;
+    let isDestroyed = false;
+    let pendingRemoval = false;
     let activeDrawerTab = "rpc"; // "rpc" | "curl"
     let lastRenderedCmd = "";
     let autoHideTimer = null;
@@ -1306,18 +1503,31 @@
         }
     }
 
+    function notifyInspectionState() {
+        const inspecting = !!(isDrawerOpen || isHovered);
+        const currentTask = activeTasks[selectedTaskIdx] || activeTasks[0];
+        if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+            try {
+                chrome.runtime.sendMessage({
+                    action: "hud_inspection_state",
+                    tabId: currentTask?.tabId || viewerTabId,
+                    inspecting
+                });
+            } catch (_) {}
+        }
+    }
+
     function toggleDrawer(forceState) {
         const target = forceState !== undefined ? !!forceState : !isDrawerOpen;
         if (target === isDrawerOpen) return;
         isDrawerOpen = target;
 
+        pillTitle.setAttribute("aria-expanded", String(isDrawerOpen));
+        detailsBtn.setAttribute("aria-expanded", String(isDrawerOpen));
+
         const chevron = shadow.querySelector(".details-chevron");
         if (chevron) {
-            if (isDrawerOpen) {
-                chevron.classList.add("open");
-            } else {
-                chevron.classList.remove("open");
-            }
+            chevron.classList.toggle("open", isDrawerOpen);
         }
 
         if (isDrawerOpen) {
@@ -1325,32 +1535,29 @@
             renderDrawer(activeTasks[selectedTaskIdx] || activeTasks[0]);
         } else {
             drawer.classList.remove("open");
+            if (pendingRemoval && !isPinned && !isHovered) {
+                teardownAndRemoveHud();
+                return;
+            }
         }
+        notifyInspectionState();
     }
 
     function setPinnedState(pinned) {
         isPinned = !!pinned;
+        pinBtn.classList.toggle("pinned", isPinned);
+        pinBtn.setAttribute("aria-pressed", String(isPinned));
+        pinBtn.title = isPinned ? "HUD is pinned. Click to unpin." : "Pin HUD to screen";
+
+        drawerPinBtn.classList.toggle("pinned", isPinned);
+        drawerPinBtn.setAttribute("aria-pressed", String(isPinned));
+        drawerPinBtn.title = isPinned ? "HUD is pinned. Click to unpin." : "Pin HUD to screen";
+
         if (isPinned) {
             clearTimers();
-            pinBtn.classList.add("pinned");
-            pinBtn.title = "HUD is pinned. Click to unpin.";
-            if (drawerPinBtn) {
-                drawerPinBtn.classList.add("pinned");
-                drawerPinBtn.title = "HUD is pinned. Click to unpin.";
-            }
-        } else {
-            pinBtn.classList.remove("pinned");
-            pinBtn.title = "Pin HUD to screen";
-            if (drawerPinBtn) {
-                drawerPinBtn.classList.remove("pinned");
-                drawerPinBtn.title = "Pin HUD to screen";
-            }
-
-            // If tasks are finished, auto-dismiss promptly on unpin
-            const allDone = activeTasks.length === 0 || activeTasks.every((t) => t.status === "completed" || t.status === "error");
-            if (allDone) {
-                scheduleIdleAutoHide(UNPIN_HIDE_DELAY_MS);
-            }
+        } else if (pendingRemoval && !isDrawerOpen && !isHovered) {
+            teardownAndRemoveHud();
+            return;
         }
 
         const currentTask = activeTasks[selectedTaskIdx] || activeTasks[0];
@@ -1362,12 +1569,13 @@
     }
 
     function showPopoverTopLayer() {
+        if (isDestroyed) return;
+        pendingRemoval = false;
         mountHostToDom();
         clearTimers();
 
         host.removeAttribute("data-hidden");
         host.style.setProperty("display", "block", "important");
-        host.style.removeProperty("pointer-events");
 
         try {
             if (typeof host.showPopover === "function" && !host.matches(":popover-open")) {
@@ -1383,9 +1591,8 @@
             if (posX != null && posY != null) {
                 applyPosition(posX, posY);
             } else {
-                // Default position: bottom-right
-                const defaultX = window.innerWidth - (root.offsetWidth || 340) - 20;
-                const defaultY = window.innerHeight - (root.offsetHeight || 60) - 20;
+                const defaultX = window.innerWidth - (root.offsetWidth || 344) - 20;
+                const defaultY = window.innerHeight - (root.offsetHeight || 64) - 20;
                 applyPosition(defaultX, defaultY);
             }
         });
@@ -1396,13 +1603,16 @@
             host.setAttribute("data-mcp-cloaked", "true");
             host.classList.add("cloaked");
             host.style.setProperty("display", "none", "important");
-            host.style.setProperty("pointer-events", "none", "important");
             root.classList.add("cloaked");
         } else {
             host.removeAttribute("data-mcp-cloaked");
             host.classList.remove("cloaked");
-            host.style.setProperty("display", "block", "important");
             root.classList.remove("cloaked");
+            if (isMounted) {
+                host.style.setProperty("display", "block", "important");
+            } else {
+                host.style.setProperty("display", "none", "important");
+            }
         }
     }
 
@@ -1417,29 +1627,63 @@
         clearTimers();
         isPinned = false;
         isHovered = false;
-        toggleDrawer(false);
-        if (pinBtn) pinBtn.classList.remove("pinned");
-        if (drawerPinBtn) drawerPinBtn.classList.remove("pinned");
+        isDrawerOpen = false;
+        drawer.classList.remove("open");
+        pillTitle.setAttribute("aria-expanded", "false");
+        detailsBtn.setAttribute("aria-expanded", "false");
+        const chevron = shadow.querySelector(".details-chevron");
+        if (chevron) chevron.classList.remove("open");
 
-        // CRITICAL HIT-TEST FIX: Immediately release pointer events across all nodes
+        pinBtn.classList.remove("pinned");
+        pinBtn.setAttribute("aria-pressed", "false");
+        drawerPinBtn.classList.remove("pinned");
+        drawerPinBtn.setAttribute("aria-pressed", "false");
+
         host.setAttribute("data-hidden", "true");
-        host.style.setProperty("pointer-events", "none", "important");
-        root.style.setProperty("pointer-events", "none", "important");
-        pillShell.style.setProperty("pointer-events", "none", "important");
-
         root.classList.remove("mounted");
         root.classList.add("unmounting");
         isMounted = false;
 
         unmountTimer = setTimeout(() => {
             try {
-                if (typeof host.hidePopover === "function") {
+                if (typeof host.hidePopover === "function" && host.matches(":popover-open")) {
                     host.hidePopover();
                 }
             } catch (_) {}
             host.style.setProperty("display", "none", "important");
-            host.style.setProperty("pointer-events", "none", "important");
             root.classList.remove("unmounting");
+        }, UNMOUNT_ANIM_MS);
+    }
+
+    function teardownAndRemoveHud() {
+        if (isDestroyed) return;
+        isDestroyed = true;
+        clearTimers();
+
+        if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+            try { chrome.runtime.onMessage.removeListener(onDirectMessage); } catch (_) {}
+        }
+        window.removeEventListener("resize", onWindowResize);
+        if (hudPort) {
+            try { hudPort.disconnect(); } catch (_) {}
+            hudPort = null;
+        }
+
+        host.setAttribute("data-hidden", "true");
+        root.classList.remove("mounted");
+        root.classList.add("unmounting");
+        isMounted = false;
+
+        setTimeout(() => {
+            try {
+                if (typeof host.hidePopover === "function" && host.matches(":popover-open")) {
+                    host.hidePopover();
+                }
+            } catch (_) {}
+            if (host.parentNode) {
+                host.parentNode.removeChild(host);
+            }
+            window.__mcpAgentHudInitialized = false;
         }, UNMOUNT_ANIM_MS);
     }
 
@@ -1448,7 +1692,7 @@
         if (isDrawerOpen || isHovered || isPinned) return;
         autoHideTimer = setTimeout(() => {
             if (!isDrawerOpen && !isHovered && !isPinned) {
-                hidePopoverTopLayer();
+                teardownAndRemoveHud();
             }
         }, delayMs);
     }
@@ -1480,7 +1724,6 @@
         });
     }
 
-    // Format JSON with safe character bounding and automatic parsing for nested strings
     function formatJsonSafely(val, maxChars = 8000) {
         if (val === undefined || val === null) return "None";
         try {
@@ -1493,7 +1736,7 @@
                     } catch (_) {}
                 }
             }
-            let str = typeof target === "string" ? target : JSON.stringify(target, null, 2);
+            const str = typeof target === "string" ? target : JSON.stringify(target, null, 2);
             if (str.length > maxChars) {
                 return str.slice(0, maxChars) + "\n... (truncated for display)";
             }
@@ -1503,23 +1746,61 @@
         }
     }
 
+    function createCopyControl(textProvider, ariaLabel) {
+        const wrap = document.createElement("span");
+        wrap.className = "detail-copy-wrap";
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "detail-copy-btn";
+        btn.setAttribute("aria-label", ariaLabel);
+        btn.innerHTML = `${ICONS.copy}<span>Copy</span>`;
+
+        const live = document.createElement("span");
+        live.className = "copy-live-status visually-hidden";
+        live.setAttribute("role", "status");
+
+        let copyTimer = null;
+        btn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const text = textProvider();
+            try {
+                await navigator.clipboard.writeText(text);
+                clearTimeout(copyTimer);
+                btn.setAttribute("data-copied", "");
+                btn.innerHTML = `${ICONS.check}<span>Copied</span>`;
+                live.textContent = "Copied";
+                copyTimer = setTimeout(() => {
+                    btn.removeAttribute("data-copied");
+                    btn.innerHTML = `${ICONS.copy}<span>Copy</span>`;
+                    live.textContent = "";
+                }, 1800);
+            } catch (_) {
+                live.textContent = "Copy failed";
+            }
+        });
+
+        wrap.appendChild(btn);
+        wrap.appendChild(live);
+        return wrap;
+    }
+
     function renderDrawer(currentTask) {
         if (!currentTask) return;
 
         const task = currentTask;
         const status = task.status || "running";
 
-        // Update slim status sub-bar
         subBarTitle.textContent = `Tab #${task.tabId} · ${task.tabTitle || "Active Tab"}`;
         subBarStatus.className = "sub-bar-status";
         if (status === "completed") {
             subBarStatus.classList.add("completed");
-            subBarStatus.innerHTML = `${ICONS.check}<span>COMPLETED</span>`;
+            subBarStatus.innerHTML = `${ICONS.check}<span>Completed</span>`;
         } else if (status === "error") {
             subBarStatus.classList.add("error");
-            subBarStatus.innerHTML = `<span>ERROR</span>`;
+            subBarStatus.innerHTML = `${ICONS.alert}<span>Error</span>`;
         } else {
-            subBarStatus.innerHTML = `<span>RUNNING</span>`;
+            subBarStatus.innerHTML = `${ICONS.pulse}<span>Running</span>`;
         }
 
         const logs = Array.isArray(task.logs) ? task.logs : [];
@@ -1531,13 +1812,14 @@
         const curlBadge = shadow.getElementById("__hud_curl_count");
         if (curlBadge) curlBadge.textContent = String(calls.length);
 
+        drawerBody.setAttribute("aria-labelledby", activeDrawerTab === "rpc" ? "__hud_tab_rpc" : "__hud_tab_curl");
         drawerBody.innerHTML = "";
 
         if (activeDrawerTab === "rpc") {
             if (logs.length === 0) {
                 const empty = document.createElement("div");
                 empty.className = "empty-placeholder";
-                empty.innerHTML = `<strong>Awaiting Tool Invocations</strong><br>Current step: ${task.executingCmd || "Idle"}`;
+                empty.textContent = `Awaiting tool invocations · ${task.executingCmd || "Idle"}`;
                 drawerBody.appendChild(empty);
                 return;
             }
@@ -1546,11 +1828,12 @@
                 const entryId = entry.rpcId || (entry.timestamp ? `log_ts_${entry.timestamp}` : `log_orig_${logs.indexOf(entry)}`);
                 const isExpanded = openTelemetryRpcId === entryId;
 
-                const item = document.createElement("div");
-                item.className = `accordion-item ${isExpanded ? "expanded" : ""}`;
+                const item = document.createElement("details");
+                item.className = "accordion-item";
+                item.setAttribute("name", "hud-telemetry-items");
+                if (isExpanded) item.open = true;
 
-                // Header
-                const hdr = document.createElement("div");
+                const hdr = document.createElement("summary");
                 hdr.className = "accordion-header";
 
                 const titleGroup = document.createElement("div");
@@ -1589,90 +1872,80 @@
                 hdr.appendChild(titleGroup);
                 hdr.appendChild(meta);
 
-                // Content
                 const content = document.createElement("div");
                 content.className = "accordion-content";
 
-                // 1. Intent Section
                 if (entry.intent) {
                     const intentSec = document.createElement("div");
                     intentSec.className = "detail-section";
                     const intentHdr = document.createElement("div");
                     intentHdr.className = "detail-heading";
                     intentHdr.textContent = "Step Intent";
-                    const intentBox = document.createElement("div");
+                    const intentBox = document.createElement("pre");
                     intentBox.className = "code-block";
                     intentBox.tabIndex = 0;
-                    intentBox.textContent = entry.intent;
+                    const intentCode = document.createElement("code");
+                    intentCode.textContent = entry.intent;
+                    intentBox.appendChild(intentCode);
                     intentSec.appendChild(intentHdr);
                     intentSec.appendChild(intentBox);
                     content.appendChild(intentSec);
                 }
 
-                // 2. Agent Request Section
                 const reqSec = document.createElement("div");
                 reqSec.className = "detail-section";
+                const reqFormatted = formatJsonSafely(entry.requestData || entry.executingCmd || { status: entry.status });
                 const reqHdr = document.createElement("div");
                 reqHdr.className = "detail-heading";
-                reqHdr.innerHTML = `<span>Agent Request</span><button type="button" class="detail-copy-btn">Copy</button>`;
-                const reqBox = document.createElement("div");
+                const reqLabel = document.createElement("span");
+                reqLabel.textContent = "Agent Request";
+                reqHdr.appendChild(reqLabel);
+                reqHdr.appendChild(createCopyControl(() => reqFormatted, "Copy agent request JSON"));
+                const reqBox = document.createElement("pre");
                 reqBox.className = "code-block";
                 reqBox.tabIndex = 0;
-                const reqFormatted = formatJsonSafely(entry.requestData || entry.executingCmd || { status: entry.status });
-                reqBox.textContent = reqFormatted;
-                reqHdr.querySelector("button").addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    navigator.clipboard.writeText(reqFormatted);
-                    reqHdr.querySelector("button").textContent = "✓ Copied";
-                    setTimeout(() => { reqHdr.querySelector("button").textContent = "Copy"; }, 1200);
-                });
+                const reqCode = document.createElement("code");
+                reqCode.textContent = reqFormatted;
+                reqBox.appendChild(reqCode);
                 reqSec.appendChild(reqHdr);
                 reqSec.appendChild(reqBox);
                 content.appendChild(reqSec);
 
-                // 3. Browser Generated Response Section (Nested Scroll)
                 const respSec = document.createElement("div");
                 respSec.className = "detail-section";
+                const respFormatted = formatJsonSafely(entry.responseData || { status: entry.status, latency_ms: entry.latencyMs });
                 const respHdr = document.createElement("div");
                 respHdr.className = "detail-heading";
-                respHdr.innerHTML = `<span>Browser Generated Response</span><button type="button" class="detail-copy-btn">Copy</button>`;
-                const respBox = document.createElement("div");
+                const respLabel = document.createElement("span");
+                respLabel.textContent = "Browser Response";
+                respHdr.appendChild(respLabel);
+                reqHdr.style.margin = "0";
+                respHdr.appendChild(createCopyControl(() => respFormatted, "Copy browser response JSON"));
+                const respBox = document.createElement("pre");
                 respBox.className = "code-block response-block";
                 respBox.tabIndex = 0;
                 respBox.setAttribute("role", "region");
                 respBox.setAttribute("aria-label", "Browser Generated Response");
-                respBox.title = "Scrollable response payload (wheel or keyboard arrows)";
-                const respFormatted = formatJsonSafely(entry.responseData || { status: entry.status, latency_ms: entry.latencyMs });
-                respBox.textContent = respFormatted;
-                respHdr.querySelector("button").addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    navigator.clipboard.writeText(respFormatted);
-                    respHdr.querySelector("button").textContent = "✓ Copied";
-                    setTimeout(() => { respHdr.querySelector("button").textContent = "Copy"; }, 1200);
-                });
+                const respCode = document.createElement("code");
+                respCode.textContent = respFormatted;
+                respBox.appendChild(respCode);
                 respSec.appendChild(respHdr);
                 respSec.appendChild(respBox);
 
-                // Subtle Rust Sanitization Footnote
                 const rustNote = document.createElement("div");
                 rustNote.className = "rust-sanitization-note";
-                rustNote.innerHTML = `${ICONS.info}<span>Raw browser response (scrubbed & sanitized by OnlyDOMs Rust engine before entering LLM context).</span>`;
+                rustNote.innerHTML = `${ICONS.info}<span>Scrubbed by OnlyDOMs Rust sanitizer before entering LLM context.</span>`;
                 respSec.appendChild(rustNote);
-
                 content.appendChild(respSec);
 
-                // Single-open accordion toggle: exactly one open item at a time
-                hdr.addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    const wasExpanded = item.classList.contains("expanded");
-                    drawerBody.querySelectorAll(".accordion-item.expanded").forEach((el) => {
-                        el.classList.remove("expanded");
-                    });
-                    if (wasExpanded) {
-                        openTelemetryRpcId = null;
-                    } else {
+                item.addEventListener("toggle", () => {
+                    if (item.open) {
                         openTelemetryRpcId = entryId;
-                        item.classList.add("expanded");
+                        drawerBody.querySelectorAll("details.accordion-item[open]").forEach((other) => {
+                            if (other !== item) other.open = false;
+                        });
+                    } else if (openTelemetryRpcId === entryId) {
+                        openTelemetryRpcId = null;
                     }
                 });
 
@@ -1689,15 +1962,16 @@
                 return;
             }
 
-            calls.slice().reverse().forEach((net, idx) => {
+            calls.slice().reverse().forEach((net) => {
                 const reqId = net.requestId || (net.timestamp ? `net_ts_${net.timestamp}` : `net_orig_${calls.indexOf(net)}`);
                 const isExpanded = openNetworkRequestId === reqId;
 
-                const item = document.createElement("div");
-                item.className = `accordion-item ${isExpanded ? "expanded" : ""}`;
+                const item = document.createElement("details");
+                item.className = "accordion-item";
+                item.setAttribute("name", "hud-network-items");
+                if (isExpanded) item.open = true;
 
-                // Header
-                const hdr = document.createElement("div");
+                const hdr = document.createElement("summary");
                 hdr.className = "accordion-header";
 
                 const titleGroup = document.createElement("div");
@@ -1716,17 +1990,16 @@
                 const st = net.status;
                 const isSuccess = st && st >= 200 && st < 300;
                 const isErr = st && st >= 400;
-                statusLabel.className = `status-pill ${isSuccess ? "ok" : isErr ? "err" : "pending"}`;
-                statusLabel.textContent = st ? String(st) : "···";
+                statusLabel.className = `status-pill ${isSuccess ? "ok" : isErr ? "err" : ""}`;
+                statusLabel.textContent = st ? String(st) : "...";
 
-                const actionBadge = document.createElement("span");
-                actionBadge.className = "network-action-badge";
                 const actionLabel = net.toolName || (net.rpcId ? `#${net.rpcId}` : null);
+                let actionBadge = null;
                 if (actionLabel) {
-                    actionBadge.textContent = `via ${actionLabel}`;
-                    if (net.intent) actionBadge.title = `Triggering Action Intent: ${net.intent}`;
-                } else {
-                    actionBadge.style.display = "none";
+                    actionBadge = document.createElement("span");
+                    actionBadge.className = "network-action-badge";
+                    actionBadge.textContent = actionLabel;
+                    if (net.intent) actionBadge.title = `Triggering intent: ${net.intent}`;
                 }
 
                 const urlSpan = document.createElement("span");
@@ -1737,32 +2010,36 @@
                 titleGroup.appendChild(chevron);
                 titleGroup.appendChild(methodLabel);
                 titleGroup.appendChild(statusLabel);
-                if (actionLabel) titleGroup.appendChild(actionBadge);
+                if (actionBadge) titleGroup.appendChild(actionBadge);
                 titleGroup.appendChild(urlSpan);
 
                 const actGroup = document.createElement("div");
                 actGroup.className = "curl-actions";
 
                 const copyBtn = document.createElement("button");
+                copyBtn.type = "button";
                 copyBtn.className = "mini-btn";
-                copyBtn.textContent = "Copy cURL";
-                copyBtn.title = "Copy shell-safe cURL to clipboard";
+                copyBtn.textContent = "cURL";
+                copyBtn.title = "Copy shell-safe cURL command";
                 copyBtn.addEventListener("click", (e) => {
+                    e.preventDefault();
                     e.stopPropagation();
                     if (navigator.clipboard && net.curlCommand) {
                         navigator.clipboard.writeText(net.curlCommand);
-                        copyBtn.textContent = "✓ Copied";
-                        setTimeout(() => { copyBtn.textContent = "Copy cURL"; }, 1200);
+                        copyBtn.textContent = "Copied";
+                        setTimeout(() => { copyBtn.textContent = "cURL"; }, 1200);
                     }
                 });
 
                 const replayBtn = document.createElement("button");
+                replayBtn.type = "button";
                 replayBtn.className = "mini-btn";
                 replayBtn.textContent = "Replay";
                 replayBtn.title = "Replay cURL via native engine";
                 replayBtn.addEventListener("click", (e) => {
+                    e.preventDefault();
                     e.stopPropagation();
-                    replayBtn.textContent = "Running...";
+                    replayBtn.textContent = "...";
                     chrome.runtime.sendMessage(
                         {
                             action: "hud_replay_curl",
@@ -1772,7 +2049,7 @@
                         },
                         (resp) => {
                             const code = resp?.result?.status_code || resp?.result?.status || "OK";
-                            replayBtn.textContent = `✓ ${code}`;
+                            replayBtn.textContent = `${code}`;
                             setTimeout(() => { replayBtn.textContent = "Replay"; }, 1600);
                         }
                     );
@@ -1784,96 +2061,85 @@
                 hdr.appendChild(titleGroup);
                 hdr.appendChild(actGroup);
 
-                // Body (Request + Response with nested scroll)
                 const content = document.createElement("div");
                 content.className = "accordion-content";
 
-                // Section 1: Triggering Action Details
                 if (net.rpcId || net.toolName || net.intent) {
                     const actSec = document.createElement("div");
                     actSec.className = "detail-section";
                     const actHdr = document.createElement("div");
                     actHdr.className = "detail-heading";
-                    actHdr.textContent = "Triggering Agent Action";
-                    const actBox = document.createElement("div");
+                    actHdr.textContent = "Triggering Action";
+                    const actBox = document.createElement("pre");
                     actBox.className = "code-block";
                     actBox.tabIndex = 0;
-                    actBox.textContent = `Action Tool: ${net.toolName || "Agent Action"} (ID: ${net.rpcId || "untracked"})\nAction Intent: ${net.intent || "No intent description recorded"}`;
+                    const actCode = document.createElement("code");
+                    actCode.textContent = `${net.toolName || "Agent Action"} (${net.rpcId || "untracked"})\n${net.intent || "No intent recorded"}`;
+                    actBox.appendChild(actCode);
                     actSec.appendChild(actHdr);
                     actSec.appendChild(actBox);
                     content.appendChild(actSec);
                 }
 
-                // Section 2: Request Details
                 const reqSec = document.createElement("div");
                 reqSec.className = "detail-section";
-                const reqHdr = document.createElement("div");
-                reqHdr.className = "detail-heading";
-                reqHdr.innerHTML = `<span>Request Details (${method})</span><button type="button" class="detail-copy-btn">Copy</button>`;
-                const reqBox = document.createElement("div");
-                reqBox.className = "code-block";
-                reqBox.tabIndex = 0;
-                const reqDetails = {
+                const reqFormatted = formatJsonSafely({
                     method,
                     url: net.url,
                     headers: net.headers || {},
                     body: net.postData || null
-                };
-                const reqFormatted = formatJsonSafely(reqDetails);
-                reqBox.textContent = reqFormatted;
-                reqHdr.querySelector("button").addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    navigator.clipboard.writeText(reqFormatted);
-                    reqHdr.querySelector("button").textContent = "✓ Copied";
-                    setTimeout(() => { reqHdr.querySelector("button").textContent = "Copy"; }, 1200);
                 });
+                const reqHdr = document.createElement("div");
+                reqHdr.className = "detail-heading";
+                const reqLbl = document.createElement("span");
+                reqLbl.textContent = `Request (${method})`;
+                reqHdr.appendChild(reqLbl);
+                reqHdr.appendChild(createCopyControl(() => reqFormatted, "Copy request details"));
+                const reqBox = document.createElement("pre");
+                reqBox.className = "code-block";
+                reqBox.tabIndex = 0;
+                const reqCode = document.createElement("code");
+                reqCode.textContent = reqFormatted;
+                reqBox.appendChild(reqCode);
                 reqSec.appendChild(reqHdr);
                 reqSec.appendChild(reqBox);
                 content.appendChild(reqSec);
 
-                // Section 3: Response Details (Nested Scroll)
                 const respSec = document.createElement("div");
                 respSec.className = "detail-section";
+                const respFormatted = typeof net.responseBody === "string" && !net.responseHeaders
+                    ? net.responseBody
+                    : formatJsonSafely({
+                        status: net.status || "Pending",
+                        headers: net.responseHeaders || {},
+                        body: net.responseBody || "(No response body captured)"
+                    });
                 const respHdr = document.createElement("div");
                 respHdr.className = "detail-heading";
-                respHdr.innerHTML = `<span>Response Details [${net.status || "Pending"}]</span><button type="button" class="detail-copy-btn">Copy</button>`;
-                const respBox = document.createElement("div");
+                const respLbl = document.createElement("span");
+                respLbl.textContent = `Response [${net.status || "Pending"}]`;
+                respHdr.appendChild(respLbl);
+                respHdr.appendChild(createCopyControl(() => respFormatted, "Copy response details"));
+                const respBox = document.createElement("pre");
                 respBox.className = "code-block response-block";
                 respBox.tabIndex = 0;
                 respBox.setAttribute("role", "region");
                 respBox.setAttribute("aria-label", "Network Response Details");
-                respBox.title = "Scrollable response payload (wheel or keyboard arrows)";
-                const respPayload = {
-                    status: net.status || "Pending / In-flight",
-                    headers: net.responseHeaders || {},
-                    body: net.responseBody || "(No response body captured / in-flight)"
-                };
-                const respFormatted = typeof net.responseBody === "string" && !net.responseHeaders
-                    ? net.responseBody
-                    : formatJsonSafely(respPayload);
-                respBox.textContent = respFormatted;
-                respHdr.querySelector("button").addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    navigator.clipboard.writeText(respFormatted);
-                    respHdr.querySelector("button").textContent = "✓ Copied";
-                    setTimeout(() => { respHdr.querySelector("button").textContent = "Copy"; }, 1200);
-                });
+                const respCode = document.createElement("code");
+                respCode.textContent = respFormatted;
+                respBox.appendChild(respCode);
                 respSec.appendChild(respHdr);
                 respSec.appendChild(respBox);
                 content.appendChild(respSec);
 
-                // Single-open accordion toggle: exactly one open item at a time
-                hdr.addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    const wasExpanded = item.classList.contains("expanded");
-                    drawerBody.querySelectorAll(".accordion-item.expanded").forEach((el) => {
-                        el.classList.remove("expanded");
-                    });
-                    if (wasExpanded) {
-                        openNetworkRequestId = null;
-                    } else {
+                item.addEventListener("toggle", () => {
+                    if (item.open) {
                         openNetworkRequestId = reqId;
-                        item.classList.add("expanded");
+                        drawerBody.querySelectorAll("details.accordion-item[open]").forEach((other) => {
+                            if (other !== item) other.open = false;
+                        });
+                    } else if (openNetworkRequestId === reqId) {
+                        openNetworkRequestId = null;
                     }
                 });
 
@@ -1885,21 +2151,27 @@
     }
 
     function renderTasks(tasks, currentTabId) {
+        if (isDestroyed) return;
         if (currentTabId != null) {
             viewerTabId = currentTabId;
         }
 
-        if (Array.isArray(tasks) && tasks.length > 0) {
-            activeTasks = tasks;
+        const scopedTasks = Array.isArray(tasks)
+            ? (viewerTabId != null ? tasks.filter((t) => Number(t.tabId) === Number(viewerTabId)) : tasks)
+            : [];
+
+        if (scopedTasks.length > 0) {
+            activeTasks = scopedTasks;
+            pendingRemoval = false;
         } else if (isDrawerOpen || isPinned || isHovered) {
-            // Retain while inspecting
+            // Retain while user is actively inspecting
         } else {
             activeTasks = [];
         }
 
         if (activeTasks.length === 0) {
             if (isMounted && !isDrawerOpen && !isPinned && !isHovered) {
-                hidePopoverTopLayer();
+                teardownAndRemoveHud();
             }
             return;
         }
@@ -1921,7 +2193,12 @@
         }
 
         const cleanTitle = (task.tabTitle || "Active Tab").trim();
-        pillTitle.innerHTML = `<span class="pill-tab-id">#${task.tabId}</span>${cleanTitle}`;
+        pillTitle.innerHTML = "";
+        const idSpan = document.createElement("span");
+        idSpan.className = "pill-tab-id";
+        idSpan.textContent = `#${task.tabId}`;
+        pillTitle.appendChild(idSpan);
+        pillTitle.appendChild(document.createTextNode(cleanTitle));
         pillTitle.title = `Tab #${task.tabId} — ${cleanTitle}`;
 
         const execStr = task.intent || task.executingCmd || `Tab #${task.tabId} active`;
@@ -1946,7 +2223,7 @@
         }
     }
 
-    // Pointer hover tracking
+    // Hover tracking
     const handlePointerEnter = () => {
         if (hoverLeaveTimer) {
             clearTimeout(hoverLeaveTimer);
@@ -1957,6 +2234,7 @@
             clearTimeout(autoHideTimer);
             autoHideTimer = null;
         }
+        notifyInspectionState();
     };
 
     const handlePointerLeave = () => {
@@ -1964,21 +2242,34 @@
         hoverLeaveTimer = setTimeout(() => {
             hoverLeaveTimer = null;
             isHovered = false;
+            notifyInspectionState();
             if (!isDrawerOpen && !isPinned) {
+                if (pendingRemoval) {
+                    teardownAndRemoveHud();
+                    return;
+                }
                 const allDone = activeTasks.every((t) => t.status === "completed" || t.status === "error");
                 if (allDone) {
                     scheduleIdleAutoHide(AUTO_HIDE_DELAY_MS);
                 }
             }
-        }, 800);
+        }, 400);
     };
 
-    root.addEventListener("mouseenter", handlePointerEnter);
-    root.addEventListener("mouseleave", handlePointerLeave);
+    pillShell.addEventListener("mouseenter", handlePointerEnter);
+    pillShell.addEventListener("mouseleave", handlePointerLeave);
+    drawer.addEventListener("mouseenter", handlePointerEnter);
+    drawer.addEventListener("mouseleave", handlePointerLeave);
 
-    // Clicking anywhere on the pill toggles drawer
-    pillInner.addEventListener("click", (e) => {
-        if (e.target.closest("button")) return;
+    pillTitle.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (justDragged) return;
+        toggleDrawer();
+    });
+
+    cmdViewport.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (justDragged) return;
         toggleDrawer();
     });
 
@@ -2008,23 +2299,34 @@
         if (currentTask && currentTask.tabId && typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
             chrome.runtime.sendMessage({ action: "hud_dismiss", tabId: currentTask.tabId });
         }
-        forceHidePopoverTopLayer();
+        teardownAndRemoveHud();
     });
+
+    const switchDrawerTab = (tabName) => {
+        activeDrawerTab = tabName;
+        rpcTabBtn.setAttribute("aria-selected", String(tabName === "rpc"));
+        curlTabBtn.setAttribute("aria-selected", String(tabName === "curl"));
+        renderDrawer(activeTasks[selectedTaskIdx] || activeTasks[0]);
+    };
 
     rpcTabBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        activeDrawerTab = "rpc";
-        rpcTabBtn.classList.add("active");
-        curlTabBtn.classList.remove("active");
-        renderDrawer(activeTasks[selectedTaskIdx] || activeTasks[0]);
+        switchDrawerTab("rpc");
     });
 
     curlTabBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        activeDrawerTab = "curl";
-        curlTabBtn.classList.add("active");
-        rpcTabBtn.classList.remove("active");
-        renderDrawer(activeTasks[selectedTaskIdx] || activeTasks[0]);
+        switchDrawerTab("curl");
+    });
+
+    // Keyboard Left/Right between tabs
+    drawerTabs.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            e.preventDefault();
+            const next = activeDrawerTab === "rpc" ? "curl" : "rpc";
+            switchDrawerTab(next);
+            (next === "rpc" ? rpcTabBtn : curlTabBtn).focus();
+        }
     });
 
     copySummaryBtn.addEventListener("click", (e) => {
@@ -2046,26 +2348,39 @@
         }
         if (navigator.clipboard) {
             navigator.clipboard.writeText(lines.join("\n"));
-            copySummaryBtn.style.color = "#38bdf8";
-            setTimeout(() => { copySummaryBtn.style.removeProperty("color"); }, 1200);
+            copySummaryBtn.innerHTML = ICONS.check;
+            copySummaryBtn.style.color = "var(--hud-success)";
+            setTimeout(() => {
+                copySummaryBtn.innerHTML = ICONS.copy;
+                copySummaryBtn.style.removeProperty("color");
+            }, 1400);
         }
     });
 
     killBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         const currentTask = activeTasks[selectedTaskIdx] || activeTasks[0];
-        if (currentTask && currentTask.tabId) {
+        if (currentTask && currentTask.tabId && typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
             chrome.runtime.sendMessage({ action: "detach_tab", tabId: currentTask.tabId }, () => {
-                forceHidePopoverTopLayer();
+                teardownAndRemoveHud();
             });
         } else {
-            forceHidePopoverTopLayer();
+            teardownAndRemoveHud();
         }
     });
 
+    // Handle removal request respecting active inspection/pin
+    function handleRemoveRequest() {
+        if (isPinned || isDrawerOpen || isHovered) {
+            pendingRemoval = true;
+            return;
+        }
+        teardownAndRemoveHud();
+    }
+
     // 1. Persistent Port Connection (`mcp-hud-port`)
     function connectHudPort() {
-        if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.connect) return;
+        if (isDestroyed || typeof chrome === "undefined" || !chrome.runtime?.connect) return;
         try {
             hudPort = chrome.runtime.connect({ name: "mcp-hud-port" });
             hudPort.onMessage.addListener((msg) => {
@@ -2074,62 +2389,70 @@
                     renderTasks(msg.tasks || [], msg.viewerTabId);
                 } else if (msg.type === "CLOAK_HUD") {
                     setCloakState(msg.cloak !== false);
-                } else if (msg.type === "CLEAR_BANNER") {
-                    hidePopoverTopLayer();
+                } else if (msg.type === "REMOVE_HUD" || msg.type === "CLEAR_BANNER") {
+                    handleRemoveRequest();
                 }
             });
             hudPort.onDisconnect.addListener(() => {
                 hudPort = null;
-                setTimeout(connectHudPort, 1500);
+                if (!isDestroyed && isMounted) {
+                    setTimeout(connectHudPort, 1500);
+                }
             });
         } catch (_) {}
     }
     connectHudPort();
 
     // 2. Direct Message Listener
-    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
-        chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-            if (!message || typeof message !== "object") return false;
+    function onDirectMessage(message, _sender, sendResponse) {
+        if (!message || typeof message !== "object") return false;
 
-            if (message.type === "CLOAK_HUD") {
-                setCloakState(true);
-                requestAnimationFrame(() => {
-                    sendResponse({ success: true, cloaked: true });
-                });
-                return true;
-            }
-            if (message.type === "UNCLOAK_HUD") {
-                setCloakState(false);
-                sendResponse({ success: true, cloaked: false });
-                return true;
-            }
-            if (message.type === "HUD_SYNC") {
-                renderTasks(message.tasks || [], message.viewerTabId);
-                sendResponse({ success: true });
-                return true;
-            }
-            if (message.type === "UPDATE_BANNER") {
-                const syntheticTask = {
-                    tabId: message.activeTabId || 1,
-                    tabTitle: message.activeTabTitle || document.title || "Active Tab",
-                    intent: message.intent || `Agent active on Tab #${message.activeTabId || 1}`,
-                    executingCmd: message.executingCmd || `Executing :: action on Tab #${message.activeTabId || 1}`,
-                    status: message.status || "running",
-                    updatedAt: Date.now(),
-                    logs: [],
-                    networkCalls: []
-                };
-                renderTasks([syntheticTask], message.viewerTabId);
-                sendResponse({ success: true });
-                return true;
-            }
-            if (message.type === "CLEAR_BANNER") {
-                hidePopoverTopLayer();
-                sendResponse({ success: true });
-                return true;
-            }
-            return false;
-        });
+        if (message.type === "HUD_PING") {
+            sendResponse({ alive: !isDestroyed, mounted: isMounted });
+            return true;
+        }
+        if (message.type === "CLOAK_HUD") {
+            setCloakState(true);
+            requestAnimationFrame(() => {
+                sendResponse({ success: true, cloaked: true });
+            });
+            return true;
+        }
+        if (message.type === "UNCLOAK_HUD") {
+            setCloakState(false);
+            sendResponse({ success: true, cloaked: false });
+            return true;
+        }
+        if (message.type === "HUD_SYNC") {
+            renderTasks(message.tasks || [], message.viewerTabId);
+            sendResponse({ success: true });
+            return true;
+        }
+        if (message.type === "REMOVE_HUD" || message.type === "CLEAR_BANNER") {
+            handleRemoveRequest();
+            sendResponse({ success: true });
+            return true;
+        }
+        if (message.type === "UPDATE_BANNER") {
+            const syntheticTask = {
+                tabId: message.activeTabId || 1,
+                tabTitle: message.activeTabTitle || document.title || "Active Tab",
+                intent: message.intent || `Agent active on Tab #${message.activeTabId || 1}`,
+                executingCmd: message.executingCmd || `Executing :: action on Tab #${message.activeTabId || 1}`,
+                status: message.status || "running",
+                updatedAt: Date.now(),
+                logs: [],
+                networkCalls: []
+            };
+            renderTasks([syntheticTask], message.activeTabId || viewerTabId);
+            sendResponse({ success: true });
+            return true;
+        }
+        return false;
+    }
+
+    if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+        chrome.runtime.onMessage.addListener(onDirectMessage);
     }
 
     // Backwards-compatible controller handle
@@ -2144,10 +2467,10 @@
                 updatedAt: Date.now(),
                 logs: [],
                 networkCalls: []
-            }], viewerTabId);
+            }], tabId);
         },
         hide() {
-            forceHidePopoverTopLayer();
+            teardownAndRemoveHud();
         }
     };
 })();

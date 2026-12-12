@@ -118,4 +118,8 @@ onlydoms status
 
 # Run a compound pipeline directly from bash
 onlydoms pipeline '[{"action":"navigate","url":"https://example.com"},{"action":"wait_for","selector":"h1"}]'
+
+# Inspect CTA handler sources or trace live click stacktraces + lazy chunks from CLI
+onlydoms sources --cta "#checkout-btn"
+onlydoms sources --cta "#checkout-btn" --trace --save-dir source_captures/checkout
 ```

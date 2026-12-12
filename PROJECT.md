@@ -11,6 +11,7 @@ OnlyDOMs consists of a modular Rust MCP server/daemon (`mcp-server/`) and a Mani
   - `src/tools/curl_runner.rs`: Zero-subprocess Rust `shlex` parser and HTTP/browser-fetch `replay_curl` engine.
   - `src/tools/report_builder.rs`: Zero-base64 WebP asset pipeline (`test_reports/<run_id>/assets/step_<n>.webp`), self-contained `@media print` HTML compiler (`overview.html`), silent CDP `Page.printToPDF` generator (`overview.pdf`), and port `9222` auto-print URL builder.
   - `src/tools/visual.rs`, `input.rs`, `navigation.rs`, `testing.rs`, `dialog.rs`, `debugger.rs`, `session.rs`: Core browser automation, HUD cloaking, and `P9` quadrant hit-test passthrough.
+  - `src/tools/source_harvester.rs` & `src/tools/source_formatter.rs`: Intelligent CDP source cataloging (`SourceRegistry`), SHA-256 source cache (`<= 16MB`), CTA static handler & live stacktrace/V8 coverage attribution (`get_tab_sources`, `trace_action_sources`), and obfuscation-resilient JS slicing/formatting.
 
 ## Feature Inventory
 | # | Feature | Module | Status |
@@ -21,3 +22,4 @@ OnlyDOMs consists of a modular Rust MCP server/daemon (`mcp-server/`) and a Mani
 | F18 | Zero-Subprocess Rust cURL Lexer (`shlex`) & Replay Engine (`replay_curl`) | `tools/curl_runner.rs`, `mcp_protocol.rs` | DONE |
 | F19 | Visual Test & Feature Overview Pipeline (`webp` -> `overview.html` -> `overview.pdf` -> HTTP `:9222/reports/`) | `tools/report_builder.rs`, `tools/testing.rs`, `websocket_hub.rs` | DONE |
 | F20 | Multi-Layer Agent Blindspot Protection (`hud_sanitizer`, `CLOAK_HUD`, `P9` Passthrough) | `filter/hud_sanitizer.rs`, `tools/input.rs`, `tools/visual.rs` | DONE |
+| F21 | Intelligent Tab Source Fetching, CTA Stacktrace Attribution & Obfuscation-Resilient Rust Slicing | `tools/source_harvester.rs`, `tools/source_formatter.rs`, `background.js` | DONE |

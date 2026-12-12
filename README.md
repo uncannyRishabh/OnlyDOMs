@@ -69,18 +69,29 @@ Most AI browser tools spin up a sterile, headless Chromium instance. This breaks
 
 ---
 
-## 🚀 1-Line Autonomous Setup
+## 🚀 1-Line Autonomous Setup & Update
 
-When dropping this repository link into any AI coding agent (Claude Code, Cursor, Windsurf, Antigravity, Devin, Copilot) or setting up locally:
+When dropping this repository into any AI coding agent (VS Code Copilot, IntelliJ IDEA / Junie, Cursor, Windsurf, Claude Code, Antigravity) or setting up locally:
 
 ### macOS / Linux
 ```bash
+# Initial setup & register across detected IDEs / agents
 ./setup.sh --install
+
+# 1-command update (rebuild binary, reload daemon & Chrome extension, sync skills)
+./setup.sh --update --pull
 ```
 
-### Windows (cmd / PowerShell)
+### Windows (cmd / PowerShell — Zero Visual Studio Overhead)
 ```cmd
+:: Initial setup (auto-configures self-contained linker if link.exe is missing)
 setup.bat --install
+
+:: Optional: use Portable MSVC instead of self-contained GNU linker
+setup.bat --install --portable-msvc
+
+:: 1-command update (stops locked daemon, rebuilds, restarts, reloads extension)
+setup.bat --update --pull
 ```
 
 ---

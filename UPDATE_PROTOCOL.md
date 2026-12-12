@@ -15,7 +15,26 @@ Execute this protocol whenever:
 
 ---
 
-## 2. Standard 6-Step Update Protocol
+## 2. One-Command Automated Update (Recommended)
+
+Run a single command from the repository root to pull (optional `--pull`), rebuild the release binary, cleanly reload/restart the daemon (handling Windows `.exe` lock replacement automatically), hot-reload the connected Chrome extension via WebSocket (`RELOAD_EXTENSION`), and sync global agent skills & IDE MCP configs:
+
+- **macOS / Linux**:
+  ```bash
+  ./setup.sh --update          # Add --pull to run git pull --ff-only first
+  ```
+- **Windows (cmd / PowerShell)**:
+  ```cmd
+  setup.bat --update           # Add --pull to run git pull --ff-only first
+  ```
+- **Or directly via the OnlyDOMs CLI**:
+  ```bash
+  onlydoms update              # Or: onlydoms update --pull
+  ```
+
+---
+
+## 3. Manual Step-by-Step Protocol (Fallback)
 
 ```mermaid
 flowchart TD

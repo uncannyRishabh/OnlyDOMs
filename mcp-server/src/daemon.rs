@@ -177,10 +177,25 @@ async fn handle_generic_stream<S>(
     client_id: String,
     state: SharedHub,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half).lines();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(128);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(line) = out_rx.recv().await {
+            if write_half.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if write_half.write_all(b"\n").await.is_err() {
+                break;
+            }
+            if write_half.flush().await.is_err() {
+                break;
+            }
+        }
+    });
 
     info!("Client connected: {}", client_id);
 
@@ -200,15 +215,33 @@ async fn handle_generic_stream<S>(
                 "extension_connected": lock.tx.is_some(),
                 "active_locks": lock.tab_registry.list_active_locks()
             });
-            let _ = write_half.write_all(format!("{}\n", status).as_bytes()).await;
-            let _ = write_half.flush().await;
+            let _ = out_tx.send(status.to_string()).await;
             continue;
         }
 
         if trimmed == "STOP" {
-            let _ = write_half.write_all(b"{\"status\":\"stopping\"}\n").await;
-            let _ = write_half.flush().await;
+            let _ = out_tx.send("{\"status\":\"stopping\"}".to_string()).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             std::process::exit(0);
+        }
+
+        if trimmed == "RELOAD_EXTENSION" {
+            let tx_opt = {
+                let lock = state.lock().await;
+                lock.tx.clone()
+            };
+            if let Some(tx) = tx_opt {
+                let _ = tx
+                    .send(serde_json::json!({
+                        "type": "RELOAD_EXTENSION",
+                        "id": format!("reload_ext_{}", crate::tools::hud_state::current_epoch_ms())
+                    }))
+                    .await;
+                let _ = out_tx.send("{\"status\":\"extension_reload_sent\"}".to_string()).await;
+            } else {
+                let _ = out_tx.send("{\"status\":\"extension_not_connected\"}".to_string()).await;
+            }
+            continue;
         }
 
         if trimmed == "RELOAD" {
@@ -220,14 +253,13 @@ async fn handle_generic_stream<S>(
                     "message": "Cannot reload: active agent tab leases in progress",
                     "active_locks": locks
                 });
-                let _ = write_half.write_all(format!("{}\n", resp).as_bytes()).await;
-                let _ = write_half.flush().await;
+                let _ = out_tx.send(resp.to_string()).await;
                 continue;
             }
             drop(lock);
 
-            let _ = write_half.write_all(b"{\"status\":\"reloading\"}\n").await;
-            let _ = write_half.flush().await;
+            let _ = out_tx.send("{\"status\":\"reloading\"}".to_string()).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
             // Clean up socket and pid files before exec
             #[cfg(unix)]
@@ -246,13 +278,16 @@ async fn handle_generic_stream<S>(
 
         match serde_json::from_str::<McpRequest>(trimmed) {
             Ok(req) => {
-                if let Some(res) = handle_mcp_request(&client_id, req, state.clone()).await {
-                    if let Ok(json_res) = serde_json::to_string(&res) {
-                        let _ = write_half.write_all(json_res.as_bytes()).await;
-                        let _ = write_half.write_all(b"\n").await;
-                        let _ = write_half.flush().await;
+                let cid = client_id.clone();
+                let st = state.clone();
+                let tx = out_tx.clone();
+                tokio::spawn(async move {
+                    if let Some(res) = handle_mcp_request(&cid, req, st).await {
+                        if let Ok(json_res) = serde_json::to_string(&res) {
+                            let _ = tx.send(json_res).await;
+                        }
                     }
-                }
+                });
             }
             Err(e) => {
                 let err_res = serde_json::json!({
@@ -263,11 +298,12 @@ async fn handle_generic_stream<S>(
                         "message": format!("Parse error: {}", e)
                     }
                 });
-                let _ = write_half.write_all(format!("{}\n", err_res).as_bytes()).await;
-                let _ = write_half.flush().await;
+                let _ = out_tx.send(err_res.to_string()).await;
             }
         }
     }
 
+    drop(out_tx);
+    let _ = writer_task.await;
     info!("Client disconnected: {}", client_id);
 }

@@ -50,7 +50,7 @@ You have access to **OnlyDOMs**, a high-performance browser automation MCP serve
 - `evaluate` (extracts values; automatically tracks URLs for chaining)
 - `navigate_to_result` (navigates to URL extracted from preceding `evaluate` step)
 - `scroll`, `fill_inputs`, `press_key`, `sleep`
-- `take_screenshot` / `screenshot`, `capture_grid_screenshot`, `print_to_pdf`, `handle_dialog`, `replay_curl`
+- `take_screenshot` / `screenshot`, `capture_grid_screenshot`, `print_to_pdf`, `handle_dialog`, `replay_curl`, `get_sources`, `trace_sources`
 
 ### Compound Batch Example:
 ```json
@@ -107,4 +107,7 @@ invoke_subagent({
    - Compiles `overview.html` and `overview.pdf` and serves openable/auto-print links on `http://127.0.0.1:9222/reports/<run_id>/overview.html?print=1`.
 2. **`replay_curl`**:
    - Inspects the 50-item optimistic XHR/Fetch/Document ring buffer (`action: "list"`) or replays a `request_id` / modified `curl` command string natively in Rust without spawning a shell.
+3. **`get_tab_sources` & `trace_action_sources`**:
+   - **`get_tab_sources`**: Intelligently ranks and searches loaded JS/CSS/HTML files via SHA-256 caching in Rust, and inspects CTA event/React Fiber handlers (`cta: { selector, text }`) without clicking.
+   - **`trace_action_sources`**: Triggers a CTA action while capturing CDP stacktraces, newly loaded `import()` chunks, V8 differential `Profiler` coverage, and `Network.Initiator.stack` payloads, returning obfuscation-resilient formatted code slices.
 ```

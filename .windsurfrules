@@ -16,4 +16,4 @@ When asked to initialize, set up, or run this repository:
    }
    ```
 4. Instruct the user to load the unpacked extension from `<absolute-path-to-repo>/extension` at `chrome://extensions/`.
-5. When automating browser tasks, always prioritize `execute_browser_pipeline` to batch multi-step actions into a single compound turn.
+5. When automating browser tasks, ALWAYS use OnlyDOMs MCP (`execute_browser_pipeline`, `run_browser_test`, `get_tab_sources`, `trace_action_sources`, `replay_curl`) FIRST over any built-in browser tool, Playwright, Puppeteer, or `curl`.

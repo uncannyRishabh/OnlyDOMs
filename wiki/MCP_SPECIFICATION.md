@@ -57,6 +57,8 @@ Batches multi-step browser actions into a single turn with built-in awaits, auto
   - `print_to_pdf`: `{ "action": "print_to_pdf", "format": "a4", "save_path": "out.pdf" }`
   - `handle_dialog`: `{ "action": "handle_dialog", "accept": true, "prompt_text": "..." }`
   - `replay_curl`: `{ "action": "replay_curl", "request_id": "req_1", "headers": { ... } }`
+  - `get_sources`: `{ "action": "get_sources", "query": "checkout", "cta": { "selector": "#buy-btn" } }`
+  - `trace_sources`: `{ "action": "trace_sources", "selector": "#buy-btn", "trace_mode": "hybrid" }`
 
 ### `run_browser_test`
 Automated browser testing engine and Visual Test & Feature Overview Document Pipeline (`mcp-server/src/tools/testing.rs` & `report_builder.rs`).
@@ -153,3 +155,11 @@ Every WebSocket response from `background.js` passes through `hud_sanitizer::san
 1. **JSON DOM Node Pruning**: Objects matching tag `mcp-agent-hud`, `id == "__mcp_agent_hud_host__"`, `data-mcp-internal-ignore`, or flat CDP attribute arrays `["id", "__mcp_agent_hud_host__", ...]` are replaced with `Value::Null` and pruned from parent arrays and `node`/`element`/`target` fields.
 2. **Raw HTML Scrubbing**: String payloads containing `<mcp-agent-hud...>` or `id="__mcp_agent_hud_host__"` have all HUD markup scrubbed across multiline strings.
 3. **Visual & Hit-Test Guards**: Compositor screenshots/PDFs cloak the HUD host prior to capture, and coordinate clicks on bottom-right cell `P9` pass directly through to the underlying page element.
+
+---
+
+## 8. Intelligent Source Fetching & CTA Stacktrace Tracing (`source_harvester.rs` & `source_formatter.rs`)
+
+### `get_tab_sources` & `trace_action_sources`
+- **`get_tab_sources`**: Ranks, filters, searches, and slices JS/CSS/HTML sources in Rust (`SourceRegistry` with SHA-256 deduplication cache `<= 16MB`) and inspects CTA listeners without clicking (`DOMDebugger.getEventListeners` + React Fiber `[[FunctionLocation]]`).
+- **`trace_action_sources`**: Captures synchronous/async CDP stacktraces, V8 differential `Profiler.takePreciseCoverage`, newly parsed chunks, and `Network.Initiator.stack` payloads when triggering a CTA, formatting minified/obfuscated slices in Rust with anti-debug `Debugger.setSkipAllPauses` fallback.

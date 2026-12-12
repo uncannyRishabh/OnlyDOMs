@@ -120,6 +120,7 @@ pub async fn close_tab(
     {
         let mut lock = state.lock().await;
         lock.tab_registry.release_tab(client_id, tab_id);
+        lock.source_registry.drop_tab(tab_id);
     }
     send_hub_command(state.clone(), Some(tab_id), "CLOSE_TAB", "", serde_json::json!({ "tabId": tab_id })).await
 }

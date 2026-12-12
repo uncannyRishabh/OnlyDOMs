@@ -465,23 +465,95 @@ pub fn prompt_user_for_rebuild(result: &UpdateCheckResult) -> bool {
     }
 }
 
+/// Clean up any leftover `.exe.old` binary from a prior Windows self-update
+pub fn cleanup_stale_old_binary() {
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        let mut old_path = exe.as_os_str().to_os_string();
+        old_path.push(".old");
+        let old = PathBuf::from(old_path);
+        if old.exists() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+/// On Windows, a running executable cannot be overwritten in-place, but it CAN be renamed
+/// so `cargo build --release` can write the updated binary cleanly.
+pub fn prepare_exe_for_rebuild() {
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        if exe.exists() {
+            let mut old_path = exe.as_os_str().to_os_string();
+            old_path.push(".old");
+            let old = PathBuf::from(old_path);
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&exe, &old);
+        }
+    }
+}
+
+/// Load portable-msvc environment overrides on Windows (`%LOCALAPPDATA%\OnlyDOMs\portable-msvc\env.json`)
+/// if present, so `cargo build` can locate `link.exe`, `LIB`, and `INCLUDE` without VS Build Tools.
+fn apply_portable_msvc_env(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let env_file = PathBuf::from(local_app_data)
+                .join("OnlyDOMs")
+                .join("portable-msvc")
+                .join("env.json");
+            if let Ok(raw) = std::fs::read_to_string(env_file) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(add_path) = val.get("path_prepend").and_then(|v| v.as_str()) {
+                        let current_path = std::env::var("PATH").unwrap_or_default();
+                        if !current_path.to_lowercase().contains(&add_path.to_lowercase()) {
+                            cmd.env("PATH", format!("{};{}", add_path, current_path));
+                        }
+                    }
+                    if let Some(lib_val) = val.get("LIB").and_then(|v| v.as_str()) {
+                        let merged = match std::env::var("LIB") {
+                            Ok(cur) if !cur.is_empty() => format!("{};{}", lib_val, cur),
+                            _ => lib_val.to_string(),
+                        };
+                        cmd.env("LIB", merged);
+                    }
+                    if let Some(inc_val) = val.get("INCLUDE").and_then(|v| v.as_str()) {
+                        let merged = match std::env::var("INCLUDE") {
+                            Ok(cur) if !cur.is_empty() => format!("{};{}", inc_val, cur),
+                            _ => inc_val.to_string(),
+                        };
+                        cmd.env("INCLUDE", merged);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// Execute `cargo build --release --manifest-path <path>` to rebuild OnlyDOMs binary
 pub fn run_cargo_build(manifest_path: &Path) -> Result<(), UpdateError> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    
+
     let working_dir = manifest_path.parent().unwrap_or(manifest_path);
     tracing::info!("Compiling updated OnlyDOMs release binary via cargo build --release...");
 
-    let output = std::process::Command::new(cargo)
-        .arg("build")
+    prepare_exe_for_rebuild();
+
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.arg("build")
         .arg("--release")
         .arg("--manifest-path")
         .arg(manifest_path)
         .current_dir(working_dir)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(UpdateError::Io)?;
+        .stderr(std::process::Stdio::piped());
+
+    apply_portable_msvc_env(&mut cmd);
+
+    let output = cmd.output().map_err(UpdateError::Io)?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();

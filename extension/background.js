@@ -3,8 +3,21 @@ let currentPortIndex = 0;
 let reconnectDelayMs = 2000;
 const MAX_RECONNECT_DELAY_MS = 15000;
 let currentWs = null;
+let isConnecting = false;
 let reconnectTimer = null;
+let heartbeatWatchdog = null;
+let lastServerMessageAt = 0;
 const attachedTabs = new Set();
+
+function safeWsSend(ws, payload) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+        ws.send(typeof payload === "string" ? payload : JSON.stringify(payload));
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
 
 // Master Specification § 1.B: Global Task & Network Store
 // Map<tabId, AgentTaskState> in memory, backed by chrome.storage.session
@@ -16,10 +29,17 @@ const latestStepByTab = new Map(); // Map<tabId, { rpcId, timestamp }>
 
 const MAX_LOGS_PER_TAB = 25;
 const MAX_NETWORK_CALLS_PER_TAB = 50;
-const IDLE_COMPLETE_HOLD_MS = 30000;
+const IDLE_COMPLETE_HOLD_MS = 5000;
 const NETWORK_CORRELATION_WINDOW_MS = 3000;
 
 const pinnedTabs = new Set();
+const inspectedTabs = new Set();
+
+const sourceTrackedTabs = new Map(); // Map<tabId, { includeCss, includeSubtargets, pageOrigin, scripts: Map, stylesheets: Map, subSessions: Set }>
+const sourceBatchQueues = new Map(); // Map<tabId, { scripts: [], stylesheets: [], timer: number|null }>
+const activeTraceWindows = new Map(); // Map<tabId, traceWindowState>
+const MAX_SOURCE_BATCH_MS = 80;
+const MAX_TRACED_PAUSES_PER_WINDOW = 25;
 
 let activeInteractingTabId = null;
 let activeInteractingTabTitle = "";
@@ -163,8 +183,286 @@ function isScriptableTabUrl(url) {
     );
 }
 
+function isInternalSourceUrl(url) {
+    if (!url || typeof url !== "string") return false;
+    const lower = url.trim().toLowerCase();
+    return (
+        lower.startsWith("chrome-extension://") ||
+        lower.startsWith("devtools://") ||
+        lower.startsWith("chrome://") ||
+        lower.includes("__onlydoms_internal")
+    );
+}
+
+function compactCallFrames(callFrames, maxFrames = 16) {
+    if (!Array.isArray(callFrames)) return [];
+    const out = [];
+    for (const cf of callFrames) {
+        if (!cf) continue;
+        const url = cf.url || "";
+        if (isInternalSourceUrl(url)) continue;
+        const loc = cf.location || cf;
+        out.push({
+            functionName: cf.functionName || "(anonymous)",
+            scriptId: loc.scriptId || cf.scriptId || "",
+            url,
+            lineNumber: Number(loc.lineNumber ?? cf.lineNumber ?? 0),
+            columnNumber: Number(loc.columnNumber ?? cf.columnNumber ?? 0)
+        });
+        if (out.length >= maxFrames) break;
+    }
+    return out;
+}
+
+function compactAsyncStack(asyncStack, depth = 0) {
+    if (!asyncStack || depth >= 5) return null;
+    return {
+        description: asyncStack.description || "async",
+        callFrames: compactCallFrames(asyncStack.callFrames, 12),
+        parent: asyncStack.parent ? compactAsyncStack(asyncStack.parent, depth + 1) : null
+    };
+}
+
+function flushSourceBatch(tabId) {
+    const q = sourceBatchQueues.get(tabId);
+    if (!q) return;
+    if (q.timer) {
+        clearTimeout(q.timer);
+        q.timer = null;
+    }
+    if (q.scripts.length === 0 && q.stylesheets.length === 0) {
+        return;
+    }
+    const st = sourceTrackedTabs.get(tabId);
+    const payload = {
+        type: "SOURCE_CATALOG_BATCH",
+        tabId,
+        pageOrigin: st?.pageOrigin || "",
+        scripts: q.scripts.splice(0, q.scripts.length),
+        stylesheets: q.stylesheets.splice(0, q.stylesheets.length)
+    };
+    if (currentWs && currentWs.readyState === WebSocket.OPEN) {
+        try {
+            currentWs.send(JSON.stringify(payload));
+        } catch (_) {}
+    }
+}
+
+function queueSourceCatalogUpdate(tabId, scriptObj, sheetObj) {
+    let q = sourceBatchQueues.get(tabId);
+    if (!q) {
+        q = { scripts: [], stylesheets: [], timer: null };
+        sourceBatchQueues.set(tabId, q);
+    }
+    if (scriptObj) q.scripts.push(scriptObj);
+    if (sheetObj) q.stylesheets.push(sheetObj);
+    if (!q.timer) {
+        q.timer = setTimeout(() => flushSourceBatch(tabId), MAX_SOURCE_BATCH_MS);
+    }
+}
+
+async function ensureSourceTracking(tabId, options = {}) {
+    const targetTabId = await resolveTargetTab(tabId);
+    const tab = await chrome.tabs.get(targetTabId);
+    let pageOrigin = "";
+    try {
+        if (tab?.url) pageOrigin = new URL(tab.url).origin;
+    } catch (_) {}
+
+    let st = sourceTrackedTabs.get(targetTabId);
+    if (!st) {
+        st = {
+            enabled: false,
+            includeCss: false,
+            includeSubtargets: true,
+            pageOrigin,
+            scripts: new Map(),
+            stylesheets: new Map(),
+            subSessions: new Set()
+        };
+        sourceTrackedTabs.set(targetTabId, st);
+    } else if (pageOrigin) {
+        st.pageOrigin = pageOrigin;
+    }
+
+    const includeCss = !!options.includeCss;
+    const includeSubtargets = options.includeSubtargets !== false;
+    const patterns = Array.isArray(options.blackboxPatterns)
+        ? options.blackboxPatterns
+        : ["^__onlydoms_internal", "^chrome-extension://", "^devtools://"];
+    const maxScriptsCacheSize = Number(options.maxScriptsCacheSize || 100000000);
+
+    if (!st.enabled) {
+        await chrome.debugger.sendCommand(
+            { tabId: targetTabId },
+            "Debugger.enable",
+            { maxScriptsCacheSize }
+        );
+        st.enabled = true;
+    }
+
+    await Promise.allSettled([
+        chrome.debugger.sendCommand({ tabId: targetTabId }, "Debugger.setAsyncCallStackDepth", { maxDepth: 16 }),
+        chrome.debugger.sendCommand({ tabId: targetTabId }, "Debugger.setBlackboxPatterns", { patterns })
+    ]);
+
+    if (includeCss && !st.includeCss) {
+        await chrome.debugger.sendCommand({ tabId: targetTabId }, "CSS.enable", {}).catch(() => {});
+        st.includeCss = true;
+    }
+
+    if (includeSubtargets && st.includeSubtargets) {
+        await chrome.debugger.sendCommand({ tabId: targetTabId }, "Target.setAutoAttach", {
+            autoAttach: true,
+            waitForDebuggerOnStart: false,
+            flatten: true
+        }).catch(() => {});
+    }
+
+    // Allow synchronous retroactive Debugger.scriptParsed / CSS.styleSheetAdded events to settle
+    await new Promise((r) => setTimeout(r, 100));
+    flushSourceBatch(targetTabId);
+
+    return {
+        success: true,
+        tabId: targetTabId,
+        pageOrigin: st.pageOrigin,
+        scripts: Array.from(st.scripts.values()),
+        stylesheets: Array.from(st.stylesheets.values())
+    };
+}
+
+async function startTraceWindow(tabId, options = {}) {
+    const tracked = await ensureSourceTracking(tabId, options);
+    const targetTabId = tracked.tabId;
+    const traceMode = options.traceMode || "hybrid";
+    const eventName = options.eventName || "click";
+    const includeCss = !!options.includeCss;
+
+    const win = {
+        traceMode,
+        eventName,
+        includeCss,
+        captureRuntimeValues: !!options.captureRuntimeValues,
+        instrumentationBpId: null,
+        pausedStacks: [],
+        newScripts: [],
+        newStylesheets: [],
+        networkInitiators: [],
+        trapHits: new Map(),
+        antiDebugBypassed: false,
+        startedAt: Date.now()
+    };
+    activeTraceWindows.set(targetTabId, win);
+
+    await chrome.debugger.sendCommand({ tabId: targetTabId }, "Profiler.enable", {}).catch(() => {});
+    await chrome.debugger.sendCommand({ tabId: targetTabId }, "Profiler.startPreciseCoverage", {
+        callCount: true,
+        detailed: true
+    }).catch(() => {});
+    const baselineRes = await chrome.debugger
+        .sendCommand({ tabId: targetTabId }, "Profiler.takePreciseCoverage", {})
+        .catch(() => ({ result: [] }));
+
+    if (includeCss) {
+        await chrome.debugger.sendCommand({ tabId: targetTabId }, "CSS.enable", {}).catch(() => {});
+        await chrome.debugger.sendCommand({ tabId: targetTabId }, "CSS.startRuleUsageTracking", {}).catch(() => {});
+        await chrome.debugger.sendCommand({ tabId: targetTabId }, "CSS.takeCoverageDelta", {}).catch(() => {});
+    }
+
+    if (traceMode === "hybrid" || traceMode === "stacktrace") {
+        await chrome.debugger
+            .sendCommand({ tabId: targetTabId }, "DOMDebugger.setEventListenerBreakpoint", { eventName })
+            .catch(() => {});
+        await chrome.debugger
+            .sendCommand({ tabId: targetTabId }, "DOMDebugger.setXHRBreakpoint", { url: "" })
+            .catch(() => {});
+        const instRes = await chrome.debugger
+            .sendCommand({ tabId: targetTabId }, "Debugger.setInstrumentationBreakpoint", {
+                instrumentation: "beforeScriptExecution"
+            })
+            .catch(() => null);
+        if (instRes?.breakpointId) {
+            win.instrumentationBpId = instRes.breakpointId;
+        }
+    }
+
+    return {
+        success: true,
+        tabId: targetTabId,
+        baselineCoverage: baselineRes?.result || []
+    };
+}
+
+async function stopTraceWindow(tabId, options = {}) {
+    const targetTabId = await resolveTargetTab(tabId);
+    const win = activeTraceWindows.get(targetTabId);
+    activeTraceWindows.delete(targetTabId);
+
+    const includeCss = !!(options.includeCss || win?.includeCss);
+    let coverageDelta = [];
+    let cssDelta = [];
+
+    try {
+        if (win) {
+            if (win.traceMode === "hybrid" || win.traceMode === "stacktrace") {
+                await chrome.debugger
+                    .sendCommand({ tabId: targetTabId }, "DOMDebugger.removeEventListenerBreakpoint", {
+                        eventName: win.eventName
+                    })
+                    .catch(() => {});
+                await chrome.debugger
+                    .sendCommand({ tabId: targetTabId }, "DOMDebugger.removeXHRBreakpoint", { url: "" })
+                    .catch(() => {});
+                if (win.instrumentationBpId) {
+                    await chrome.debugger
+                        .sendCommand({ tabId: targetTabId }, "Debugger.removeBreakpoint", {
+                            breakpointId: win.instrumentationBpId
+                        })
+                        .catch(() => {});
+                }
+            }
+            await chrome.debugger
+                .sendCommand({ tabId: targetTabId }, "Debugger.setSkipAllPauses", { skip: false })
+                .catch(() => {});
+            await chrome.debugger.sendCommand({ tabId: targetTabId }, "Debugger.resume", {}).catch(() => {});
+        }
+
+        const covRes = await chrome.debugger
+            .sendCommand({ tabId: targetTabId }, "Profiler.takePreciseCoverage", {})
+            .catch(() => ({ result: [] }));
+        coverageDelta = covRes?.result || [];
+        await chrome.debugger.sendCommand({ tabId: targetTabId }, "Profiler.stopPreciseCoverage", {}).catch(() => {});
+        await chrome.debugger.sendCommand({ tabId: targetTabId }, "Profiler.disable", {}).catch(() => {});
+
+        if (includeCss) {
+            const cssRes = await chrome.debugger
+                .sendCommand({ tabId: targetTabId }, "CSS.takeCoverageDelta", {})
+                .catch(() => ({ coverage: [] }));
+            cssDelta = cssRes?.coverage || [];
+            await chrome.debugger.sendCommand({ tabId: targetTabId }, "CSS.stopRuleUsageTracking", {}).catch(() => {});
+        }
+    } finally {
+        flushSourceBatch(targetTabId);
+    }
+
+    const st = sourceTrackedTabs.get(targetTabId);
+    return {
+        success: true,
+        tabId: targetTabId,
+        pageOrigin: st?.pageOrigin || "",
+        newScripts: win?.newScripts || [],
+        newStylesheets: win?.newStylesheets || [],
+        pausedStacks: win?.pausedStacks || [],
+        networkInitiators: win?.networkInitiators || [],
+        coverageDelta,
+        cssDelta,
+        antiDebugBypassed: !!win?.antiDebugBypassed
+    };
+}
+
 // ---------------------------------------------------------------------------
-// Cross-Tab Floating Pill HUD Synchronization (§ 1.B, § 2, § 3)
+// Per-Tab Scoped Floating HUD Injection & 5s Removal Lifecycle
 // ---------------------------------------------------------------------------
 
 function getActiveTasksArray() {
@@ -172,80 +470,120 @@ function getActiveTasksArray() {
 }
 
 async function ensureHudInjectedInTab(tabId) {
-    if (!tabId) return;
+    const numericTabId = Number(tabId);
+    if (!numericTabId || isNaN(numericTabId)) return false;
     try {
-        const tab = await chrome.tabs.get(tabId);
-        if (!tab || !isScriptableTabUrl(tab.url)) return;
+        const tab = await chrome.tabs.get(numericTabId);
+        if (!tab || !isScriptableTabUrl(tab.url || tab.pendingUrl)) return false;
+
+        try {
+            const ping = await chrome.tabs.sendMessage(numericTabId, { type: "HUD_PING" });
+            if (ping && ping.alive) return true;
+        } catch (_) {}
 
         await chrome.scripting.executeScript({
-            target: { tabId },
+            target: { tabId: numericTabId },
             files: ["content/content_tree.js", "content/content_hud.js"]
+        });
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function syncHudToTab(tabId) {
+    const numericTabId = Number(tabId);
+    if (!numericTabId || isNaN(numericTabId)) return;
+
+    const task = taskStore.get(numericTabId);
+    if (!task) {
+        await removeHudFromTab(numericTabId);
+        return;
+    }
+
+    const payload = {
+        type: "HUD_SYNC",
+        tasks: [task],
+        viewerTabId: numericTabId
+    };
+
+    let deliveredViaPort = false;
+    for (const [port, portTabId] of hudPorts.entries()) {
+        if (Number(portTabId) === numericTabId) {
+            try {
+                port.postMessage(payload);
+                deliveredViaPort = true;
+            } catch (_) {
+                hudPorts.delete(port);
+            }
+        }
+    }
+
+    if (!deliveredViaPort) {
+        const injected = await ensureHudInjectedInTab(numericTabId);
+        if (!injected) return;
+        try {
+            await chrome.tabs.sendMessage(numericTabId, payload);
+        } catch (_) {}
+    } else {
+        try {
+            await chrome.tabs.sendMessage(numericTabId, payload);
+        } catch (_) {}
+    }
+}
+
+async function removeHudFromTab(tabId) {
+    const numericTabId = Number(tabId);
+    if (!numericTabId || isNaN(numericTabId)) return;
+
+    for (const [port, portTabId] of hudPorts.entries()) {
+        if (Number(portTabId) === numericTabId) {
+            try {
+                port.postMessage({ type: "REMOVE_HUD", tabId: numericTabId });
+            } catch (_) {
+                hudPorts.delete(port);
+            }
+        }
+    }
+
+    try {
+        await chrome.tabs.sendMessage(numericTabId, {
+            type: "REMOVE_HUD",
+            tabId: numericTabId
         });
     } catch (_) {}
 }
 
-async function broadcastHudStateToAllTabs() {
-    const tasks = getActiveTasksArray();
-
-    // 1. Broadcast over all connected persistent `mcp-hud-port` channels
-    for (const [port, portTabId] of hudPorts.entries()) {
-        try {
-            port.postMessage({
-                type: "HUD_SYNC",
-                tasks,
-                viewerTabId: portTabId
-            });
-        } catch (_) {
-            hudPorts.delete(port);
-        }
+async function broadcastHudStateToAllTabs(targetTabId = null) {
+    if (targetTabId != null) {
+        await syncHudToTab(targetTabId);
+        return;
     }
-
-    // 2. Also hydrate the user's currently focused tab in each window (and target tabs)
-    //    even if the tab was opened before the extension loaded
-    try {
-        const activeTabs = await chrome.tabs.query({ active: true });
-        for (const tab of activeTabs) {
-            if (!tab.id || !isScriptableTabUrl(tab.url)) continue;
-            try {
-                await chrome.tabs.sendMessage(tab.id, {
-                    type: "HUD_SYNC",
-                    tasks,
-                    viewerTabId: tab.id
-                });
-            } catch (_) {
-                if (tasks.length > 0) {
-                    await ensureHudInjectedInTab(tab.id);
-                    try {
-                        await chrome.tabs.sendMessage(tab.id, {
-                            type: "HUD_SYNC",
-                            tasks,
-                            viewerTabId: tab.id
-                        });
-                    } catch (_) {}
-                }
-            }
-        }
-    } catch (_) {}
+    for (const tid of Array.from(taskStore.keys())) {
+        await syncHudToTab(tid);
+    }
 }
 
 function scheduleTaskCompletionCleanup(tabId, holdMs = IDLE_COMPLETE_HOLD_MS) {
-    if (pinnedTabs.has(Number(tabId))) {
+    const numericTabId = Number(tabId);
+    if (!numericTabId || isNaN(numericTabId)) return;
+    if (pinnedTabs.has(numericTabId) || inspectedTabs.has(numericTabId)) {
         return;
     }
-    if (completionTimers.has(tabId)) {
-        clearTimeout(completionTimers.get(tabId));
+    if (completionTimers.has(numericTabId)) {
+        clearTimeout(completionTimers.get(numericTabId));
     }
-    const timer = setTimeout(() => {
-        completionTimers.delete(tabId);
-        if (pinnedTabs.has(Number(tabId))) return;
-        const state = taskStore.get(tabId);
+    const timer = setTimeout(async () => {
+        completionTimers.delete(numericTabId);
+        if (pinnedTabs.has(numericTabId) || inspectedTabs.has(numericTabId)) return;
+        const state = taskStore.get(numericTabId);
         if (state && (state.status === "completed" || state.status === "error")) {
-            taskStore.delete(tabId);
+            taskStore.delete(numericTabId);
             persistTaskStore();
-            broadcastHudStateToAllTabs();
+            await removeHudFromTab(numericTabId);
         }
     }, holdMs);
-    completionTimers.set(tabId, timer);
+    completionTimers.set(numericTabId, timer);
 }
 
 async function upsertAgentTaskState({
@@ -352,7 +690,7 @@ async function upsertAgentTaskState({
     activeInteractingTabTitle = resolvedTitle;
     persistTaskStore();
 
-    await broadcastHudStateToAllTabs();
+    await broadcastHudStateToAllTabs(numericTabId);
 
     if (status === "completed" || status === "error") {
         scheduleTaskCompletionCleanup(numericTabId, IDLE_COMPLETE_HOLD_MS);
@@ -365,9 +703,11 @@ function removeTaskForTab(tabId) {
         clearTimeout(completionTimers.get(numericTabId));
         completionTimers.delete(numericTabId);
     }
+    pinnedTabs.delete(numericTabId);
+    inspectedTabs.delete(numericTabId);
     taskStore.delete(numericTabId);
     persistTaskStore();
-    broadcastHudStateToAllTabs();
+    removeHudFromTab(numericTabId);
 }
 
 async function clearAllBanners() {
@@ -375,11 +715,19 @@ async function clearAllBanners() {
         clearTimeout(timer);
     }
     completionTimers.clear();
+    const affectedTabIds = new Set([
+        ...Array.from(taskStore.keys()),
+        ...Array.from(hudPorts.values()).filter(Boolean)
+    ]);
+    pinnedTabs.clear();
+    inspectedTabs.clear();
     taskStore.clear();
     activeInteractingTabId = null;
     activeInteractingTabTitle = "";
     persistTaskStore();
-    await broadcastHudStateToAllTabs();
+    for (const tid of affectedTabIds) {
+        await removeHudFromTab(tid);
+    }
 }
 
 // Helper to describe raw CDP commands when no explicit HUD_STATE_UPDATE was sent prior
@@ -493,11 +841,18 @@ async function resolveTargetTab(requestedTabId) {
 }
 
 function connect(overridePort) {
+    if (isConnecting) return;
     if (currentWs && (currentWs.readyState === WebSocket.OPEN || currentWs.readyState === WebSocket.CONNECTING)) {
         return;
     }
 
+    isConnecting = true;
     chrome.storage.session.get(["wsUrl", "preferredPort"], async (res) => {
+        if (currentWs && (currentWs.readyState === WebSocket.OPEN || currentWs.readyState === WebSocket.CONNECTING)) {
+            isConnecting = false;
+            return;
+        }
+
         let port = overridePort || res.preferredPort;
         if (!port) {
             port = CANDIDATE_PORTS[currentPortIndex % CANDIDATE_PORTS.length];
@@ -508,6 +863,7 @@ function connect(overridePort) {
         try {
             ws = new WebSocket(url);
         } catch (_) {
+            isConnecting = false;
             currentPortIndex++;
             scheduleReconnect();
             return;
@@ -522,12 +878,26 @@ function connect(overridePort) {
         }, 3000);
 
         ws.onopen = () => {
+            isConnecting = false;
             clearTimeout(connectTimeout);
+            lastServerMessageAt = Date.now();
+            if (heartbeatWatchdog) clearInterval(heartbeatWatchdog);
+            heartbeatWatchdog = setInterval(() => {
+                if (currentWs !== ws) {
+                    clearInterval(heartbeatWatchdog);
+                    heartbeatWatchdog = null;
+                    return;
+                }
+                if (ws.readyState === WebSocket.OPEN && Date.now() - lastServerMessageAt > 20000) {
+                    try { ws.close(); } catch (_) {}
+                }
+            }, 5000);
             chrome.storage.session.set({ connected: true, activePort: port, browserWide: true });
             reconnectDelayMs = 2000;
         };
 
         ws.onmessage = async (event) => {
+            lastServerMessageAt = Date.now();
             let data;
             try {
                 data = JSON.parse(event.data);
@@ -536,7 +906,7 @@ function connect(overridePort) {
             }
 
             if (data.type === "PING") {
-                try { ws.send(JSON.stringify({ id: data.id, result: "pong" })); } catch (_) {}
+                safeWsSend(ws, { id: data.id, result: "pong" });
                 return;
             }
 
@@ -615,8 +985,12 @@ function connect(overridePort) {
                         });
                     }
 
+                    const cdpTarget = { tabId: targetTabId };
+                    if (data.sessionId) {
+                        cdpTarget.sessionId = data.sessionId;
+                    }
                     const res = await chrome.debugger.sendCommand(
-                        { tabId: targetTabId },
+                        cdpTarget,
                         data.method,
                         data.params
                     );
@@ -633,13 +1007,12 @@ function connect(overridePort) {
                         });
                     }
 
-                    // Schedule automatic transition to completed -> auto-hide if no subsequent command arrives within 600ms
-                    scheduleTaskCompletionCleanup(targetTabId, IDLE_COMPLETE_HOLD_MS);
+                    // Safety fallback: if a task remains "running" after a visual capture with no follow-up, mark completed
                     const taskAfter = taskStore.get(targetTabId);
-                    if (taskAfter) {
+                    if (taskAfter && taskAfter.status === "running") {
                         setTimeout(() => {
                             const current = taskStore.get(targetTabId);
-                            if (current && Date.now() - current.updatedAt >= 450 && current.status === "running") {
+                            if (current && Date.now() - current.updatedAt >= 1400 && current.status === "running") {
                                 upsertAgentTaskState({
                                     tabId: targetTabId,
                                     tabTitle: current.tabTitle,
@@ -648,12 +1021,12 @@ function connect(overridePort) {
                                     status: "completed"
                                 });
                             }
-                        }, 500);
+                        }, 1500);
                     }
 
-                    ws.send(JSON.stringify({ id: data.id, result: res }));
+                    safeWsSend(ws, { id: data.id, result: res });
                 } catch (e) {
-                    ws.send(JSON.stringify({ id: data.id, error: e.message }));
+                    safeWsSend(ws, { id: data.id, error: e?.message || String(e) });
                 }
             } else if (data.type === "INJECT_SCRIPT") {
                 try {
@@ -825,6 +1198,27 @@ function connect(overridePort) {
                 } catch (e) {
                     ws.send(JSON.stringify({ id: data.id, error: e.message }));
                 }
+            } else if (data.type === "ENABLE_SOURCE_TRACKING") {
+                try {
+                    const res = await ensureSourceTracking(data.tabId, data);
+                    safeWsSend(ws, { id: data.id, result: res });
+                } catch (e) {
+                    safeWsSend(ws, { id: data.id, error: e?.message || String(e) });
+                }
+            } else if (data.type === "TRACE_WINDOW_START") {
+                try {
+                    const res = await startTraceWindow(data.tabId, data);
+                    safeWsSend(ws, { id: data.id, result: res });
+                } catch (e) {
+                    safeWsSend(ws, { id: data.id, error: e?.message || String(e) });
+                }
+            } else if (data.type === "TRACE_WINDOW_STOP") {
+                try {
+                    const res = await stopTraceWindow(data.tabId, data);
+                    safeWsSend(ws, { id: data.id, result: res });
+                } catch (e) {
+                    safeWsSend(ws, { id: data.id, error: e?.message || String(e) });
+                }
             } else if (data.type === "RELOAD_EXTENSION") {
                 ws.send(JSON.stringify({ id: data.id, result: { success: true } }));
                 setTimeout(() => chrome.runtime.reload(), 100);
@@ -832,8 +1226,15 @@ function connect(overridePort) {
         };
 
         ws.onclose = () => {
+            isConnecting = false;
             clearTimeout(connectTimeout);
-            currentWs = null;
+            if (heartbeatWatchdog) {
+                clearInterval(heartbeatWatchdog);
+                heartbeatWatchdog = null;
+            }
+            if (currentWs === ws) {
+                currentWs = null;
+            }
             chrome.storage.session.set({ connected: false });
             clearAllBanners();
             if (!overridePort && !res.preferredPort) {
@@ -848,19 +1249,26 @@ function connect(overridePort) {
     });
 }
 
-// Persistent HUD Port Listener (`mcp-hud-port`) for instant cross-tab hydration
+// Persistent HUD Port Listener (`mcp-hud-port`) scoped strictly to tabs with active/grace tasks
 chrome.runtime.onConnect.addListener((port) => {
     if (port.name !== "mcp-hud-port") return;
     const senderTabId = port.sender?.tab?.id || null;
     hudPorts.set(port, senderTabId);
 
-    // Immediately hydrate newly connected tab content script
     try {
-        port.postMessage({
-            type: "HUD_SYNC",
-            tasks: getActiveTasksArray(),
-            viewerTabId: senderTabId
-        });
+        const task = senderTabId ? taskStore.get(Number(senderTabId)) : null;
+        if (task) {
+            port.postMessage({
+                type: "HUD_SYNC",
+                tasks: [task],
+                viewerTabId: senderTabId
+            });
+        } else {
+            port.postMessage({
+                type: "REMOVE_HUD",
+                tabId: senderTabId
+            });
+        }
     } catch (_) {}
 
     port.onDisconnect.addListener(() => {
@@ -868,45 +1276,17 @@ chrome.runtime.onConnect.addListener((port) => {
     });
 });
 
-// § 1.B.2: Instant Tab-Switch Hydration whenever the user switches tabs
+// Hydrate HUD on tab switch ONLY if that specific tab has an active/grace-period task
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
-    const tasks = getActiveTasksArray();
-    if (tasks.length === 0) return;
-
-    await ensureHudInjectedInTab(activeInfo.tabId);
-    try {
-        await chrome.tabs.sendMessage(activeInfo.tabId, {
-            type: "HUD_SYNC",
-            tasks,
-            viewerTabId: activeInfo.tabId
-        });
-    } catch (_) {}
+    if (!taskStore.has(activeInfo.tabId)) return;
+    await syncHudToTab(activeInfo.tabId);
 });
-
-// Clean up any legacy warning banner across existing open tabs on install/startup
-async function cleanupLegacyBannersAcrossAllTabs() {
-    try {
-        const tabs = await chrome.tabs.query({});
-        for (const tab of tabs) {
-            if (!tab.id || !isScriptableTabUrl(tab.url)) continue;
-            try {
-                await chrome.scripting.executeScript({
-                    target: { tabId: tab.id },
-                    files: ["content/content_tree.js", "content/content_hud.js"]
-                });
-            } catch (_) {}
-        }
-    } catch (_) {}
-}
 
 chrome.runtime.onInstalled.addListener(() => {
     chrome.storage.session.set({ activeSession: null, connected: false, browserWide: true });
     loadBlockedPatterns();
-    cleanupLegacyBannersAcrossAllTabs();
     connect();
 });
-
-cleanupLegacyBannersAcrossAllTabs();
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     const newUrl = changeInfo.url || tab.url || tab.pendingUrl;
@@ -929,21 +1309,192 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
         return;
     }
 
-    if (taskStore.has(tabId) && changeInfo.title) {
+    if (taskStore.has(tabId)) {
         const existing = taskStore.get(tabId);
-        if (existing) {
+        if (existing && changeInfo.title) {
             existing.tabTitle = changeInfo.title;
             taskStore.set(tabId, existing);
             persistTaskStore();
-            await broadcastHudStateToAllTabs();
+        }
+        if (changeInfo.status === "complete" || changeInfo.title) {
+            await syncHudToTab(tabId);
         }
     }
 });
 
-// § 4.A: Optimistic CDP Network Interception & Dialog Event Forwarder
+// § 4.A: Optimistic CDP Network Interception, Source Tracking & Dialog Event Forwarder
 chrome.debugger.onEvent.addListener((source, method, params) => {
     const tabId = source.tabId;
     if (!tabId) return;
+    const subSessionId = source.sessionId || null;
+
+    if (method === "Debugger.paused") {
+        const cdpTarget = subSessionId ? { tabId, sessionId: subSessionId } : { tabId };
+        const win = activeTraceWindows.get(tabId);
+        if (!win) {
+            return;
+        }
+
+        const reason = params?.reason || "paused";
+        const frames = compactCallFrames(params?.callFrames, 16);
+        const topKey = frames[0]
+            ? `${frames[0].scriptId}:${frames[0].lineNumber}:${frames[0].columnNumber}`
+            : reason;
+        const trapCount = (win.trapHits.get(topKey) || 0) + 1;
+        win.trapHits.set(topKey, trapCount);
+
+        const isAntiDebugTrap =
+            (reason === "other" || reason === "debugCommand") && trapCount >= 3;
+
+        if (isAntiDebugTrap) {
+            win.antiDebugBypassed = true;
+            chrome.debugger
+                .sendCommand(cdpTarget, "Debugger.setSkipAllPauses", { skip: true })
+                .catch(() => {});
+            chrome.debugger.sendCommand(cdpTarget, "Debugger.resume", {}).catch(() => {});
+            return;
+        }
+
+        const captureAndResume = async () => {
+            const runtimeValues = [];
+            try {
+                if (
+                    win.captureRuntimeValues &&
+                    !win.antiDebugBypassed &&
+                    frames.length > 0 &&
+                    params?.callFrames?.[0]?.scopeChain?.[0]?.object?.objectId
+                ) {
+                    const scopeObjId = params.callFrames[0].scopeChain[0].object.objectId;
+                    const propsRes = await Promise.race([
+                        chrome.debugger.sendCommand(cdpTarget, "Runtime.getProperties", {
+                            objectId: scopeObjId,
+                            ownProperties: true
+                        }),
+                        new Promise((resolve) => setTimeout(() => resolve(null), 20))
+                    ]);
+                    if (propsRes?.result) {
+                        for (const p of propsRes.result.slice(0, 8)) {
+                            const val = p?.value;
+                            if (!p?.name || !val) continue;
+                            if (val.value !== undefined) {
+                                runtimeValues.push({
+                                    name: p.name,
+                                    value_preview: String(val.value).slice(0, 200)
+                                });
+                            } else if (val.description) {
+                                runtimeValues.push({
+                                    name: p.name,
+                                    value_preview: String(val.description).slice(0, 200)
+                                });
+                            }
+                        }
+                    }
+                }
+            } catch (_) {
+            } finally {
+                chrome.debugger.sendCommand(cdpTarget, "Debugger.resume", {}).catch(() => {});
+            }
+
+            if (frames.length > 0 && win.pausedStacks.length < MAX_TRACED_PAUSES_PER_WINDOW) {
+                const stackEntry = {
+                    reason,
+                    sessionId: subSessionId,
+                    timestampMs: Date.now(),
+                    hitBreakpoints: params?.hitBreakpoints || [],
+                    callFrames: frames,
+                    asyncStackTrace: compactAsyncStack(params?.asyncStackTrace, 0),
+                    runtimeValues
+                };
+                win.pausedStacks.push(stackEntry);
+                if (currentWs && currentWs.readyState === WebSocket.OPEN) {
+                    try {
+                        currentWs.send(
+                            JSON.stringify({
+                                type: "TRACE_PAUSED_STACK",
+                                tabId,
+                                payload: stackEntry
+                            })
+                        );
+                    } catch (_) {}
+                }
+            }
+        };
+
+        captureAndResume();
+        return;
+    }
+
+    if (method === "Debugger.scriptParsed") {
+        const url = params?.url || "";
+        const isDefaultCtx = params?.executionContextAuxData?.isDefault !== false;
+        if (!isDefaultCtx || isInternalSourceUrl(url)) {
+            return;
+        }
+        const scriptObj = {
+            scriptId: params.scriptId,
+            sessionId: subSessionId,
+            url,
+            hash: params.hash || "",
+            startLine: params.startLine || 0,
+            endLine: params.endLine || 0,
+            endColumn: params.endColumn || 0,
+            length: params.length || null,
+            isModule: !!params.isModule,
+            sourceMapURL: params.sourceMapURL || "",
+            executionContextAuxData: params.executionContextAuxData || null,
+            parsedAtMs: Date.now()
+        };
+        const st = sourceTrackedTabs.get(tabId);
+        const key = subSessionId ? `${subSessionId}:${params.scriptId}` : params.scriptId;
+        if (st) {
+            st.scripts.set(key, scriptObj);
+        }
+        const win = activeTraceWindows.get(tabId);
+        if (win) {
+            win.newScripts.push(scriptObj);
+        }
+        queueSourceCatalogUpdate(tabId, scriptObj, null);
+        return;
+    }
+
+    if (method === "CSS.styleSheetAdded") {
+        const hdr = params?.header;
+        if (!hdr?.styleSheetId) return;
+        const url = hdr.sourceURL || "";
+        if (isInternalSourceUrl(url)) return;
+        const sheetObj = {
+            styleSheetId: hdr.styleSheetId,
+            sessionId: subSessionId,
+            sourceURL: url,
+            isInline: !!hdr.isInline,
+            length: hdr.length || 0,
+            addedAtMs: Date.now()
+        };
+        const st = sourceTrackedTabs.get(tabId);
+        if (st) {
+            st.stylesheets.set(hdr.styleSheetId, sheetObj);
+        }
+        const win = activeTraceWindows.get(tabId);
+        if (win) {
+            win.newStylesheets.push(sheetObj);
+        }
+        queueSourceCatalogUpdate(tabId, null, sheetObj);
+        return;
+    }
+
+    if (method === "Target.attachedToTarget") {
+        const childSessionId = params?.sessionId;
+        const targetType = params?.targetInfo?.type || "";
+        const st = sourceTrackedTabs.get(tabId);
+        if (childSessionId && st && st.includeSubtargets && (targetType === "iframe" || targetType === "worker")) {
+            st.subSessions.add(childSessionId);
+            const subTarget = { tabId, sessionId: childSessionId };
+            chrome.debugger.sendCommand(subTarget, "Debugger.enable", { maxScriptsCacheSize: 50000000 }).catch(() => {});
+            chrome.debugger.sendCommand(subTarget, "Runtime.enable", {}).catch(() => {});
+            chrome.debugger.sendCommand(subTarget, "Network.enable", { maxPostDataSize: 65536 }).catch(() => {});
+        }
+        return;
+    }
 
     if (method === "Page.javascriptDialogOpening" || method === "Page.javascriptDialogClosed") {
         if (currentWs && currentWs.readyState === WebSocket.OPEN) {
@@ -959,26 +1510,87 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         return;
     }
 
-    // § 4.A.2 & 4.A.3: Capture only XHR, Fetch, and Document requests within 3000ms of an agent step
+    // § 4.A.2 & 4.A.3: Capture XHR/Fetch/Document for cURL replay + Script/Stylesheet initiator stacks for Source Tracing
     if (method === "Network.requestWillBeSent") {
         const resourceType = params?.type || "Fetch";
         const lowerType = String(resourceType).toLowerCase();
-        if (lowerType !== "xhr" && lowerType !== "fetch" && lowerType !== "document") {
+        const isCurlTarget = lowerType === "xhr" || lowerType === "fetch" || lowerType === "document";
+        const isSourceTarget = lowerType === "script" || lowerType === "stylesheet";
+        if (!isCurlTarget && !isSourceTarget) {
             return;
         }
         const now = Date.now();
+        const reqObj = params?.request || {};
+        const requestId = params?.requestId || `req_${now}`;
+        const url = reqObj.url || "";
+        const httpMethod = (reqObj.method || "GET").toUpperCase();
+        const postData = reqObj.postData ? String(reqObj.postData).slice(0, 65536) : null;
+
+        const rawInit = params?.initiator;
+        const compactInitiator = rawInit ? {
+            type: rawInit.type || "other",
+            url: rawInit.url || "",
+            lineNumber: rawInit.lineNumber ?? 0,
+            columnNumber: rawInit.columnNumber ?? 0,
+            stack: rawInit.stack ? {
+                callFrames: compactCallFrames(rawInit.stack.callFrames, 12),
+                parent: compactAsyncStack(rawInit.stack.parent, 0)
+            } : null
+        } : null;
+
+        const win = activeTraceWindows.get(tabId);
+        if (win && compactInitiator && !isInternalSourceUrl(url)) {
+            const initEntry = {
+                requestId,
+                sessionId: subSessionId,
+                url,
+                method: httpMethod,
+                resourceType,
+                postData: postData ? postData.slice(0, 300) : null,
+                timestampMs: now,
+                initiator: compactInitiator
+            };
+            win.networkInitiators.push(initEntry);
+            if (currentWs && currentWs.readyState === WebSocket.OPEN) {
+                try {
+                    currentWs.send(JSON.stringify({
+                        type: "SCRIPT_NETWORK_INITIATOR",
+                        tabId,
+                        payload: initEntry
+                    }));
+                } catch (_) {}
+            }
+        } else if (isSourceTarget && compactInitiator && !isInternalSourceUrl(url)) {
+            if (currentWs && currentWs.readyState === WebSocket.OPEN) {
+                try {
+                    currentWs.send(JSON.stringify({
+                        type: "SCRIPT_NETWORK_INITIATOR",
+                        tabId,
+                        payload: {
+                            requestId,
+                            sessionId: subSessionId,
+                            url,
+                            method: httpMethod,
+                            resourceType,
+                            timestampMs: now,
+                            initiator: compactInitiator
+                        }
+                    }));
+                } catch (_) {}
+            }
+        }
+
+        if (!isCurlTarget) {
+            return;
+        }
+
         const latestStep = latestStepByTab.get(tabId);
         const isCorrelated = latestStep && now - latestStep.timestamp <= NETWORK_CORRELATION_WINDOW_MS;
         const correlatedRpcId = isCorrelated ? latestStep.rpcId : null;
         const correlatedToolName = isCorrelated ? (latestStep.toolName || null) : null;
         const correlatedIntent = isCorrelated ? (latestStep.intent || null) : null;
 
-        const reqObj = params?.request || {};
-        const requestId = params?.requestId || `req_${now}`;
-        const url = reqObj.url || "";
-        const httpMethod = (reqObj.method || "GET").toUpperCase();
         const headers = reqObj.headers || {};
-        const postData = reqObj.postData ? String(reqObj.postData).slice(0, 65536) : null;
         const curlCommand = buildCurlString(httpMethod, url, headers, postData);
 
         const captured = {
@@ -1012,7 +1624,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
                 task.networkCalls.shift();
             }
             taskStore.set(tabId, task);
-            broadcastHudStateToAllTabs();
+            broadcastHudStateToAllTabs(tabId);
         }
 
         if (currentWs && currentWs.readyState === WebSocket.OPEN) {
@@ -1051,7 +1663,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
                     if (!chrome.runtime.lastError && bodyRes && bodyRes.body) {
                         const bodyText = bodyRes.base64Encoded ? "[base64 binary]" : bodyRes.body;
                         cap.responseBody = bodyText.length > 102400 ? bodyText.slice(0, 102400) + "\n... (truncated)" : bodyText;
-                        broadcastHudStateToAllTabs();
+                        broadcastHudStateToAllTabs(tabId);
                     }
                 });
             } catch (_) {}
@@ -1073,7 +1685,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
                     }));
                 } catch (_) {}
             }
-            broadcastHudStateToAllTabs();
+            broadcastHudStateToAllTabs(tabId);
         }
     } else if (method === "Network.loadingFinished") {
         const requestId = params?.requestId;
@@ -1109,7 +1721,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
                                 }));
                             } catch (_) {}
                         }
-                        broadcastHudStateToAllTabs();
+                        broadcastHudStateToAllTabs(tabId);
                     }
                     pendingNetworkRequests.delete(requestId);
                 });
@@ -1140,21 +1752,31 @@ chrome.tabs.onCreated.addListener((tab) => {
     }
 });
 
+function cleanupSourceStateForTab(tabId) {
+    sourceTrackedTabs.delete(tabId);
+    activeTraceWindows.delete(tabId);
+    const q = sourceBatchQueues.get(tabId);
+    if (q?.timer) clearTimeout(q.timer);
+    sourceBatchQueues.delete(tabId);
+}
+
 chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId) {
         attachedTabs.delete(source.tabId);
+        cleanupSourceStateForTab(source.tabId);
         removeTaskForTab(source.tabId);
     }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
     attachedTabs.delete(tabId);
+    cleanupSourceStateForTab(tabId);
     removeTaskForTab(tabId);
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.action === "hud_pin") {
-        const tid = Number(msg.tabId);
+        const tid = Number(msg.tabId || sender?.tab?.id);
         if (tid) {
             if (msg.pinned) {
                 pinnedTabs.add(tid);
@@ -1166,15 +1788,35 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
                 pinnedTabs.delete(tid);
                 const task = taskStore.get(tid);
                 const isDone = !task || task.status === "completed" || task.status === "error";
-                scheduleTaskCompletionCleanup(tid, isDone ? 1500 : IDLE_COMPLETE_HOLD_MS);
+                scheduleTaskCompletionCleanup(tid, isDone ? IDLE_COMPLETE_HOLD_MS : IDLE_COMPLETE_HOLD_MS);
             }
         }
         sendResponse({ success: true, pinned: tid ? pinnedTabs.has(tid) : false });
         return true;
+    } else if (msg.action === "hud_inspection_state") {
+        const tid = Number(msg.tabId || sender?.tab?.id);
+        if (tid) {
+            if (msg.inspecting) {
+                inspectedTabs.add(tid);
+                if (completionTimers.has(tid)) {
+                    clearTimeout(completionTimers.get(tid));
+                    completionTimers.delete(tid);
+                }
+            } else {
+                inspectedTabs.delete(tid);
+                const task = taskStore.get(tid);
+                if (task && (task.status === "completed" || task.status === "error")) {
+                    scheduleTaskCompletionCleanup(tid, IDLE_COMPLETE_HOLD_MS);
+                }
+            }
+        }
+        sendResponse({ success: true });
+        return true;
     } else if (msg.action === "hud_dismiss") {
-        const tid = Number(msg.tabId);
+        const tid = Number(msg.tabId || sender?.tab?.id);
         if (tid) {
             pinnedTabs.delete(tid);
+            inspectedTabs.delete(tid);
             removeTaskForTab(tid);
         }
         sendResponse({ success: true });
@@ -1302,6 +1944,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             connect(port);
         });
         return true;
+    }
+});
+
+try {
+    chrome.alarms.create("onlydoms-ws-keepalive", { periodInMinutes: 0.5 });
+} catch (_) {
+    try { chrome.alarms.create("onlydoms-ws-keepalive", { periodInMinutes: 1 }); } catch (_) {}
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === "onlydoms-ws-keepalive") {
+        if (!currentWs || currentWs.readyState !== WebSocket.OPEN) {
+            connect();
+        }
     }
 });
 

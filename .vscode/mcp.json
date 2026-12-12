@@ -1,6 +1,7 @@
 {
-  "mcpServers": {
+  "servers": {
     "onlydoms": {
+      "type": "stdio",
       "command": "${workspaceFolder}/mcp-server/target/release/onlydoms",
       "args": ["--port", "9222"]
     }

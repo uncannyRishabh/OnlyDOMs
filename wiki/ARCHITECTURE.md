@@ -30,6 +30,7 @@ Unlike conventional headless automation libraries (e.g. Puppeteer, Playwright, S
 │  ├── WebSocket & Report Hub (127.0.0.1:9222 /reports/<run_id>/)     │
 │  ├── Pre-Flight HUD Broadcaster (hud_state.rs, 180-char _intent)    │
 │  ├── Network Harvester & Rust cURL Replay (network_harvester.rs)    │
+│  ├── Intelligent Source Harvester & Formatter (source_harvester.rs) │
 │  ├── Visual Report Compiler (report_builder.rs: WebP -> HTML -> PDF)│
 │  └── Multi-Layer Blindspot Filter (filter/hud_sanitizer.rs)         │
 └──────────────────────────────────┬──────────────────────────────────┘
@@ -54,3 +55,5 @@ Unlike conventional headless automation libraries (e.g. Puppeteer, Playwright, S
    - Stores up to 50 XHR/Fetch/Document requests per tab (`< 2MB` memory ceiling), correlates requests occurring within `3000ms` of an agent step (`rpc_id`), serializes shell-safe POSIX `curl` commands, and replays them via pure-Rust `shlex` + native HTTP or in-tab `fetch` (`replay_curl`).
 4. **`tools/report_builder.rs` & `websocket_hub.rs`**:
    - Saves cloaked `webp` (`quality: 75`) screenshots to `test_reports/<run_id>/assets/step_<n>.webp`, compiles `overview.html` and `overview.pdf`, and serves openable and `?print=1` auto-print links on `http://127.0.0.1:9222/reports/<run_id>/`.
+5. **`tools/source_harvester.rs` & `tools/source_formatter.rs`**:
+   - Maintains per-tab CDP script/stylesheet catalogs (`Debugger.scriptParsed`, `CSS.styleSheetAdded`, `Target.setAutoAttach`), a global `16 MB` SHA-256 content cache, differential V8 `Profiler` execution baselines, and a pure-Rust JS slice extractor/micro-formatter that slices minified/obfuscated bundles around exact `(line, col)` and `CoverageRange` hits.

@@ -67,7 +67,7 @@ pub async fn interact(state: SharedHub, tab_id: Option<u64>, params: Value) -> R
     };
 
     let dim_res = send_cdp_command(state.clone(), tab_id, "Runtime.evaluate", serde_json::json!({
-        "expression": "JSON.stringify({width: window.innerWidth, height: window.innerHeight})",
+        "expression": "JSON.stringify({width: window.innerWidth, height: window.innerHeight}) //# sourceURL=__onlydoms_internal_input__.js",
         "returnByValue": true
     })).await?;
     let val_str = dim_res.get("result").and_then(|r| r.get("value")).and_then(|v| v.as_str()).unwrap_or("{}");
@@ -91,7 +91,8 @@ pub async fn interact(state: SharedHub, tab_id: Option<u64>, params: Value) -> R
                     tagName: (el.tagName || '').toLowerCase(),
                     id: el.id || null
                 }};
-            }})()",
+            }})()
+            //# sourceURL=__onlydoms_internal_input__.js",
             passthrough = HUD_HIT_TEST_PASSTHROUGH_JS,
             x = x,
             y = y

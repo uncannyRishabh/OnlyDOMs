@@ -1,0 +1,6 @@
+{
+  "chat.agentHost.browserUse.enabled": false,
+  "workbench.browser.enableChatTools": false,
+  "chat.useAgentsMdFiles": true,
+  "chat.useAgentSkills": true
+}

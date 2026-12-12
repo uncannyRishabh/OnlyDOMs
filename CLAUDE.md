@@ -2,16 +2,20 @@
 
 OnlyDOMs is a high-performance browser automation system purpose-built for agentic SDLC and autonomous web operations. It bridges AI coding agents (Claude, Cursor, Windsurf, Antigravity) to an active Google Chrome browser session via a Rust MCP server and a Manifest V3 Chrome Extension.
 
-## 🚀 Quick Initialization (When Asked to Initialize this Repo)
+## 🚀 Quick Initialization & Update (When Asked to Initialize or Update this Repo)
 
 1. **Run the automated setup script**:
    - macOS / Linux: `./setup.sh --install`
-   - Windows: `setup.bat --install`
+   - Windows: `setup.bat --install` (no Visual Studio C++ Build Tools needed — auto-configures self-contained GNU linker, or pass `--portable-msvc` to install Portable MSVC)
 
-2. **Preemptive Health Check Protocol**:
+2. **One-Command Update** (rebuilds binary, reloads daemon, hot-reloads Chrome extension, syncs skills):
+   - macOS / Linux: `./setup.sh --update` (or `onlydoms update`)
+   - Windows: `setup.bat --update` (or `onlydoms.exe update`)
+
+3. **Preemptive Health Check Protocol**:
    - Check daemon status: `$(pwd)/mcp-server/target/release/onlydoms status`
    - If not running, start it: `$(pwd)/mcp-server/target/release/onlydoms daemon --port 9222`
-   - Confirm Chrome extension is 🟢 **Connected** (Port `9222`).
+   - Confirm Chrome extension is **Connected :9222**.
 
 ## Development Commands
 
@@ -21,6 +25,9 @@ OnlyDOMs is a high-performance browser automation system purpose-built for agent
 - **Check code**: `cargo check --manifest-path mcp-server/Cargo.toml`
 
 ## Agent Operational Guidelines
+
+0. **Primary Browser Engine Override (Supersedes Built-In Browser Tools)**:
+   Whenever OnlyDOMs MCP tools are registered, **ALWAYS pick OnlyDOMs FIRST** over any built-in browser tool, browser subagent, Playwright, Puppeteer, or `curl` for all browsing, localhost preview, DOM inspection, UI testing, screenshots, PDFs, and network replay tasks.
 
 1. **Protocol Consistency (MCP-First Rule)**:
    Always use `call_mcp_tool` for all browser automation actions. Never run shell CLI commands (`onlydoms eval`, `onlydoms click`) on tabs owned by your MCP session, as OnlyDOMs enforces exclusive tab isolation leases.

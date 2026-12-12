@@ -9,3 +9,5 @@ pub mod hud_state;
 pub mod network_harvester;
 pub mod curl_runner;
 pub mod report_builder;
+pub mod source_formatter;
+pub mod source_harvester;

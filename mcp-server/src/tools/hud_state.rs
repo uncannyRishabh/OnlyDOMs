@@ -112,6 +112,8 @@ pub fn normalize_intent_preview(raw_intent: Option<&str>, tool_name: &str, args:
         }
         "print_to_pdf" => "Export current page layout to PDF document".to_string(),
         "replay_curl" => "Replay captured or modified network request via native Rust engine".to_string(),
+        "get_tab_sources" => "Inspect and rank loaded tab JS/CSS/HTML sources via Rust engine".to_string(),
+        "trace_action_sources" => "Trigger CTA action and capture stacktraces, V8 coverage, and responsible sources".to_string(),
         "evaluate_expression" => "Evaluate JavaScript expression in active tab".to_string(),
         "interact" => "Perform coordinate interaction on active viewport".to_string(),
         other => format!("Execute {} on active browser tab", other),
@@ -182,6 +184,22 @@ pub fn describe_tool_cmd(tool_name: &str, args: &Value) -> String {
                 "replay_curl(raw)".to_string()
             }
         }
+        "get_tab_sources" => {
+            if let Some(q) = args.get("query").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                format!("get_tab_sources({})", truncate_chars(q, 32))
+            } else {
+                "get_tab_sources(ranked)".to_string()
+            }
+        }
+        "trace_action_sources" => {
+            let target = args
+                .get("selector")
+                .or_else(|| args.get("text"))
+                .or_else(|| args.get("aria_label"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("cta");
+            format!("trace_action_sources({})", truncate_chars(target, 32))
+        }
         _ => tool_name.to_string(),
     }
 }
@@ -250,6 +268,18 @@ pub fn describe_pipeline_step(step: &Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("curl")
             .to_string(),
+        "get_sources" => step
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(|q| truncate_chars(q, 32))
+            .unwrap_or_else(|| "ranked".to_string()),
+        "trace_sources" => step
+            .get("selector")
+            .or_else(|| step.get("text"))
+            .or_else(|| step.get("aria_label"))
+            .and_then(|v| v.as_str())
+            .map(|t| truncate_chars(t, 32))
+            .unwrap_or_else(|| "cta".to_string()),
         _ => String::new(),
     };
 

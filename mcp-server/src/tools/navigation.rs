@@ -125,7 +125,8 @@ pub async fn execute_browser_pipeline(
                                 resolve(false);
                             }}
                         }});
-                    }})()",
+                    }})()
+                    //# sourceURL=__onlydoms_internal_wait__.js",
                     selector.replace('\'', "\\'"),
                     timeout_ms
                 );
@@ -321,7 +322,8 @@ pub async fn execute_browser_pipeline(
                                 href: href,
                                 reactTriggered: reactTriggered
                             }};
-                        }})()",
+                        }})()
+                        //# sourceURL=__onlydoms_internal_click__.js",
                         selector.replace('\'', "\\'"),
                         text.replace('\'', "\\'"),
                         aria_label.replace('\'', "\\'")
@@ -416,7 +418,8 @@ pub async fn execute_browser_pipeline(
                             window.scrollBy({{ left: {}, top: {}, behavior: 'smooth' }});
                             return {{ scrolled: true, mode: 'window', scrollY: window.scrollY }};
                         }}
-                    }})()",
+                    }})()
+                    //# sourceURL=__onlydoms_internal_scroll__.js",
                     selector.replace('\'', "\\'"),
                     delta_x, delta_y,
                     delta_x, delta_y
@@ -592,12 +595,43 @@ pub async fn execute_browser_pipeline(
                     "result": res
                 }));
             }
+            "get_sources" => {
+                let res = crate::tools::source_harvester::get_tab_sources(state.clone(), current_tab, step.clone()).await?;
+                step_results.push(serde_json::json!({
+                    "step": idx,
+                    "action": "get_sources",
+                    "status": "ok",
+                    "result": res
+                }));
+            }
+            "trace_sources" => {
+                let mut trace_args = step.clone();
+                if let Some(obj) = trace_args.as_object_mut() {
+                    let sub_action = step
+                        .get("trace_action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("click");
+                    obj.insert("action".to_string(), serde_json::json!(sub_action));
+                }
+                let res = Box::pin(crate::tools::source_harvester::trace_action_sources(
+                    state.clone(),
+                    current_tab,
+                    trace_args,
+                ))
+                .await?;
+                step_results.push(serde_json::json!({
+                    "step": idx,
+                    "action": "trace_sources",
+                    "status": "ok",
+                    "result": res
+                }));
+            }
             _ => {}
         }
     }
 
     let res = send_cdp_command(state.clone(), current_tab, "Runtime.evaluate", serde_json::json!({
-        "expression": "window.location.href",
+        "expression": "window.location.href //# sourceURL=__onlydoms_internal_url__.js",
         "returnByValue": true
     })).await;
     if let Ok(val) = res {

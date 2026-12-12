@@ -1,16 +1,9 @@
 /**
  * OnlyDOMs Popup Control Center & Site Policy Manager
- *
- * Implements:
- * - Real-time WebSocket connection status badge & port indicator (F7)
- * - Active agent session leases monitor & Emergency Detach All (F7)
- * - Persistent site policy blacklist with chrome.storage.local (F8)
- * - Modern Web Guidance compliant interactions & interactive templates
  */
 
 const STORAGE_KEY_BLACKLIST = "blockedDomains";
 
-// DOM Elements
 const connectionPill = document.getElementById("connectionPill");
 const connectionText = document.getElementById("connectionText");
 const activePortNumber = document.getElementById("activePortNumber");
@@ -23,25 +16,38 @@ const addPatternForm = document.getElementById("addPatternForm");
 const patternInput = document.getElementById("patternInput");
 const inputError = document.getElementById("inputError");
 const blacklistContainer = document.getElementById("blacklistContainer");
-const toggleSettingsBtn = document.getElementById("toggleSettingsBtn");
-const settingsDrawer = document.getElementById("settingsDrawer");
+const settingsDisclosure = document.getElementById("settingsDisclosure");
 const customPortInput = document.getElementById("customPortInput");
 const savePortBtn = document.getElementById("savePortBtn");
 const statusToast = document.getElementById("statusToast");
+const confirmClearDialog = document.getElementById("confirmClearDialog");
+const confirmClearDesc = document.getElementById("confirmClearDesc");
 
 let toastTimer = null;
 let currentBlockedDomains = [];
 let activeSessionsCache = [];
 
 // ---------------------------------------------------------------------------
-// Feedback Toast
+// Feedback Toast (Top-Layer Popover)
 // ---------------------------------------------------------------------------
 function showToast(message, durationMs = 2400) {
   if (toastTimer) clearTimeout(toastTimer);
   statusToast.textContent = message;
-  statusToast.style.display = "block";
+  try {
+    if (!statusToast.matches(":popover-open")) {
+      statusToast.showPopover();
+    }
+  } catch (_) {
+    statusToast.style.display = "block";
+  }
   toastTimer = setTimeout(() => {
-    statusToast.style.display = "none";
+    try {
+      if (statusToast.matches(":popover-open")) {
+        statusToast.hidePopover();
+      }
+    } catch (_) {
+      statusToast.style.display = "none";
+    }
   }, durationMs);
 }
 
@@ -50,12 +56,12 @@ function showToast(message, durationMs = 2400) {
 // ---------------------------------------------------------------------------
 function showInputError(msg) {
   inputError.textContent = msg;
-  inputError.style.display = "block";
+  inputError.hidden = false;
 }
 
 function clearInputError() {
   inputError.textContent = "";
-  inputError.style.display = "none";
+  inputError.hidden = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -75,13 +81,13 @@ function normalizePattern(raw) {
     lower.startsWith("devtools://") ||
     lower.startsWith("edge://")
   ) {
-    throw new Error("Internal browser URLs (about:blank, chrome://) cannot be blocked.");
+    throw new Error("Internal browser URLs cannot be blocked.");
   }
 
   if (trimmed.startsWith("*.")) {
     const root = trimmed.slice(2).trim();
     if (!root || root.includes("*") || root.includes("/")) {
-      throw new Error("Invalid wildcard format. Expected format: *.example.com");
+      throw new Error("Invalid wildcard format. Expected: *.example.com");
     }
     return `*.${root.toLowerCase()}`;
   }
@@ -121,18 +127,17 @@ function renderBlacklist(domains) {
   blockedCountBadge.textContent = `${domains.length} blocked`;
 
   if (domains.length === 0) {
-    clearAllBtn.style.display = "none";
+    clearAllBtn.hidden = true;
     blacklistContainer.innerHTML = `
       <div class="empty-state">
-        <span class="empty-icon" aria-hidden="true">🛡️</span>
-        <p class="empty-title">All Sites Permitted</p>
-        <p class="empty-desc">No blocked domains. Agents can interact with all non-internal browser tabs.</p>
+        <p class="empty-title">All sites permitted</p>
+        <p class="empty-desc">No blocked domains. Agents can inspect all non-internal browser tabs.</p>
       </div>
     `;
     return;
   }
 
-  clearAllBtn.style.display = "inline-flex";
+  clearAllBtn.hidden = false;
 
   domains.forEach((pattern) => {
     const item = document.createElement("div");
@@ -144,13 +149,10 @@ function renderBlacklist(domains) {
     const tag = document.createElement("span");
     tag.className = "pattern-type-tag";
     if (pattern.startsWith("*.")) {
-      tag.classList.add("tag-wildcard");
       tag.textContent = "Wildcard";
     } else if (pattern.includes("://") || pattern.includes("/")) {
-      tag.classList.add("tag-prefix");
       tag.textContent = "Prefix";
     } else {
-      tag.classList.add("tag-exact");
       tag.textContent = "Exact";
     }
 
@@ -165,7 +167,7 @@ function renderBlacklist(domains) {
     const deleteBtn = document.createElement("button");
     deleteBtn.className = "pattern-delete-btn";
     deleteBtn.type = "button";
-    deleteBtn.innerHTML = "&times;";
+    deleteBtn.innerHTML = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>`;
     deleteBtn.title = `Remove ${pattern}`;
     deleteBtn.setAttribute("aria-label", `Remove ${pattern}`);
     deleteBtn.addEventListener("click", () => handleRemovePattern(pattern));
@@ -194,7 +196,7 @@ async function handleAddPattern(e) {
     (p) => p.toLowerCase() === normalized.toLowerCase()
   );
   if (exists) {
-    showInputError(`Pattern "${normalized}" is already in the blacklist.`);
+    showInputError(`"${normalized}" is already blocked.`);
     patternInput.focus();
     return;
   }
@@ -202,30 +204,24 @@ async function handleAddPattern(e) {
   const updated = [normalized, ...currentBlockedDomains];
   await saveBlacklist(updated);
   patternInput.value = "";
-  showToast(`Blocked: ${normalized}`);
+  showToast(`Blocked ${normalized}`);
 }
 
 async function handleRemovePattern(patternToRemove) {
   const updated = currentBlockedDomains.filter((p) => p !== patternToRemove);
   await saveBlacklist(updated);
-  showToast(`Removed: ${patternToRemove}`);
+  showToast(`Removed ${patternToRemove}`);
 }
 
-async function handleClearAll() {
+function handleClearAll() {
   if (currentBlockedDomains.length === 0) return;
-  const confirmed = confirm(
-    `Remove all ${currentBlockedDomains.length} blocked site pattern(s)?`
-  );
-  if (!confirmed) return;
-
-  await saveBlacklist([]);
-  showToast("Site blacklist cleared");
+  confirmClearDesc.textContent = `Remove all ${currentBlockedDomains.length} blocked site pattern(s)? Agents will regain access to those domains.`;
+  confirmClearDialog.showModal();
 }
 
 // ---------------------------------------------------------------------------
 // Connection & Active Session Monitor
 // ---------------------------------------------------------------------------
-
 function updateConnectionUI(connected, port) {
   const displayPort = port || 9222;
   activePortNumber.textContent = `Port ${displayPort}`;
@@ -236,7 +232,7 @@ function updateConnectionUI(connected, port) {
   connectionPill.className = "connection-badge";
   if (connected) {
     connectionPill.classList.add("status-connected");
-    connectionText.textContent = `Connected (${displayPort})`;
+    connectionText.textContent = `Connected :${displayPort}`;
     connectionPill.title = `Connected to daemon hub on ws://127.0.0.1:${displayPort}/mcp-relay`;
   } else {
     connectionPill.classList.add("status-disconnected");
@@ -302,9 +298,8 @@ function renderActiveSessions(sessions) {
   if (count === 0) {
     sessionsList.innerHTML = `
       <div class="empty-state">
-        <span class="empty-icon" aria-hidden="true">🍃</span>
-        <p class="empty-title">No Active Leases</p>
-        <p class="empty-desc">Agents lease tabs dynamically on demand when executing browser tools.</p>
+        <p class="empty-title">No active tab leases</p>
+        <p class="empty-desc">Tabs are leased automatically when an agent executes a browser tool.</p>
       </div>
     `;
     return;
@@ -365,13 +360,14 @@ function handleEmergencyDetachAll() {
   if (activeSessionsCache.length === 0 && emergencyDetachBtn.disabled) return;
 
   emergencyDetachBtn.disabled = true;
-  emergencyDetachBtn.textContent = "Detaching...";
+  const labelSpan = emergencyDetachBtn.querySelector("span");
+  if (labelSpan) labelSpan.textContent = "Detaching...";
 
   chrome.runtime.sendMessage({ action: "detach_all" }, (res) => {
-    emergencyDetachBtn.textContent = "🚨 Detach All";
+    if (labelSpan) labelSpan.textContent = "Detach All";
     if (chrome.runtime.lastError || (res && !res.success)) {
       chrome.runtime.sendMessage({ action: "disconnect" }, () => {
-        showToast("Agent sessions detached");
+        showToast("All agent sessions detached");
         refreshSessionsAndStatus();
       });
       return;
@@ -382,47 +378,22 @@ function handleEmergencyDetachAll() {
 }
 
 // ---------------------------------------------------------------------------
-// Settings Drawer Toggle
+// Port Config
 // ---------------------------------------------------------------------------
-
-function toggleSettings() {
-  const isHidden = settingsDrawer.style.display === "none";
-  const chevron = toggleSettingsBtn.querySelector(".chevron-arrow");
-  if (isHidden) {
-    settingsDrawer.style.display = "block";
-    requestAnimationFrame(() => {
-      settingsDrawer.classList.add("open");
-    });
-    toggleSettingsBtn.setAttribute("aria-expanded", "true");
-    if (chevron) chevron.classList.add("open");
-    customPortInput.focus();
-  } else {
-    settingsDrawer.classList.remove("open");
-    toggleSettingsBtn.setAttribute("aria-expanded", "false");
-    if (chevron) chevron.classList.remove("open");
-    setTimeout(() => {
-      settingsDrawer.style.display = "none";
-    }, 200);
-  }
-}
-
 function handleSavePort() {
   const port = parseInt(customPortInput.value, 10);
   if (!port || isNaN(port) || port < 1024 || port > 65535) {
-    showToast("Invalid port number (1024 - 65535)");
+    showToast("Invalid port (1024 - 65535)");
     return;
   }
 
   chrome.runtime.sendMessage({ action: "set_port", port }, () => {
     showToast(`Connecting to port ${port}...`);
-    toggleSettings();
+    settingsDisclosure.open = false;
     setTimeout(refreshSessionsAndStatus, 600);
   });
 }
 
-// ---------------------------------------------------------------------------
-// Interactive Syntax Templates
-// ---------------------------------------------------------------------------
 function initializeSyntaxChips() {
   document.querySelectorAll(".syntax-chip").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -439,14 +410,26 @@ function initializeSyntaxChips() {
 // ---------------------------------------------------------------------------
 // Initialization
 // ---------------------------------------------------------------------------
-
 function initializeEventListeners() {
   addPatternForm.addEventListener("submit", handleAddPattern);
   patternInput.addEventListener("input", clearInputError);
   clearAllBtn.addEventListener("click", handleClearAll);
   emergencyDetachBtn.addEventListener("click", handleEmergencyDetachAll);
-  toggleSettingsBtn.addEventListener("click", toggleSettings);
   savePortBtn.addEventListener("click", handleSavePort);
+
+  settingsDisclosure.addEventListener("toggle", () => {
+    if (settingsDisclosure.open) {
+      customPortInput.focus();
+    }
+  });
+
+  confirmClearDialog.addEventListener("close", async () => {
+    if (confirmClearDialog.returnValue === "confirm") {
+      await saveBlacklist([]);
+      showToast("Site blacklist cleared");
+    }
+  });
+
   initializeSyntaxChips();
 
   chrome.storage.onChanged.addListener((changes, area) => {

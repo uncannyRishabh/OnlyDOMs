@@ -1,4 +1,4 @@
-.PHONY: all init install build test run clean
+.PHONY: all init install update reload-extension build test run clean
 
 all: build
 
@@ -7,6 +7,12 @@ init:
 
 install:
 	@./setup.sh --install
+
+update:
+	@./setup.sh --update
+
+reload-extension:
+	@./mcp-server/target/release/onlydoms reload-extension
 
 build:
 	cd mcp-server && cargo build --release
